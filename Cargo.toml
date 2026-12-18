@@ -21,7 +21,7 @@ exclude = ["examples/*"]
 
 [dependencies]
 worker = { version = "0.9", features = ["http"] }
-connectrpc = { version = "0.9", default-features = false }
+connectrpc = { version = "0.10", default-features = false }
 http = "1"
 http-body = "1"
 bytes = "1"
@@ -55,9 +55,9 @@ worker-macros = { version = "0.9", features = ["http"] }
 # transports which we don't use, so leave it off. `json` is opt-in as of 0.8 —
 # without it the JSON codec is compiled out and `application/json` requests are
 # rejected with HTTP 415.
-connectrpc = { version = "0.9", default-features = false, features = ["gzip", "json"] }
+connectrpc = { version = "0.10", default-features = false, features = ["gzip", "json"] }
 
-buffa = { version = "0.9", features = ["json"] }
+buffa = { version = "0.9.2", features = ["json"] }
 
 http = "1"
 http-body = "1"
@@ -72,7 +72,7 @@ tower = { version = "0.5", features = ["util"] }
 
 wasm-bindgen = "0.2"
 
-connectrpc-build = { version = "0.9" }
+connectrpc-build = { version = "0.10" }
 
 # Profile tuned for shipping wasm: small + fast enough.
 [profile.release]
