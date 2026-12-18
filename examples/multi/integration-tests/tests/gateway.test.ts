@@ -1,5 +1,7 @@
 import { describe, it, expect } from "vitest";
+import { gzipSync, gunzipSync } from "node:zlib";
 import { echoDoClient, gatewayClient } from "./helpers";
+import { mf, mfUrl } from "./mf";
 
 describe("GatewayService.greet (e2e via service binding)", () => {
   it("greets a named user — proves the call hops through echo-worker", async () => {
@@ -111,5 +113,37 @@ describe("EchoDO direct (e2e via DO outer fetch handler)", () => {
     const res = await client.echo({ message: "json-ping" });
     expect(res.echoed).toBe("json-ping");
     expect(res.servedBy).toBe("echo-do");
+  });
+});
+
+// connect-web never compresses requests, so this drives the Connect
+// protocol by hand to exercise the wasm build's gzip codec in both
+// directions.
+describe("GatewayService.greet with gzip", () => {
+  it("decompresses a gzip request and gzips the response", async () => {
+    // Large enough that the response clears the compression threshold.
+    const name = "x".repeat(4096);
+    const res = await mf.dispatchFetch(
+      `${mfUrl}/multi.gateway.v1.GatewayService/Greet`,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "content-encoding": "gzip",
+          "accept-encoding": "gzip",
+          "connect-protocol-version": "1",
+        },
+        body: gzipSync(JSON.stringify({ name })),
+      },
+    );
+    expect(res.status).toBe(200);
+    // Miniflare hands back the encoded body and moves the worker's
+    // `content-encoding` header to `mf-content-encoding`.
+    expect(res.headers.get("mf-content-encoding")).toBe("gzip");
+    const body = JSON.parse(
+      gunzipSync(Buffer.from(await res.arrayBuffer())).toString(),
+    );
+    expect(body.greeting).toBe(`Hello, ${name}!`);
+    expect(body.upstream).toBe("echo-worker");
   });
 });
