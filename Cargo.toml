@@ -20,7 +20,7 @@ license = "MIT"
 exclude = ["examples/*"]
 
 [dependencies]
-worker = { version = "0.9", features = ["http"] }
+worker = { version = "0.10", features = ["http"] }
 connectrpc = { version = "0.10", default-features = false }
 http = "1"
 http-body = "1"
@@ -46,8 +46,8 @@ connectrpc-workers = { path = "." }
 multi-proto = { path = "examples/multi/proto-crate" }
 
 # Cloudflare Workers
-worker = { version = "0.9", features = ["http"] }
-worker-macros = { version = "0.9", features = ["http"] }
+worker = { version = "0.10", features = ["http"] }
+worker-macros = { version = "0.10", features = ["http"] }
 
 # ConnectRPC. `default-features = false` drops `zstd` + `streaming` (C bindings
 # / platform bits that won't link on wasm32-unknown-unknown). `gzip` stays —

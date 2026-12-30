@@ -9,28 +9,34 @@
  */
 
 import { Miniflare } from "miniflare";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(__dirname, "..", "..");
 
-/** Module manifest for a worker-build output directory. */
+/** Module manifest for a worker-build output directory. worker-build doesn't
+ *  bundle: `index.js` imports `index_bg.js` and any wasm-bindgen `snippets/`,
+ *  so every module in the directory has to be listed. */
 function loadWorker(name: string) {
   const buildDir = resolve(repoRoot, name, "build");
+  const files = readdirSync(buildDir, { recursive: true, encoding: "utf-8" });
   return {
     mainModule: "index.js",
-    modules: {
-      "index.js": {
-        type: "esm" as const,
-        contents: readFileSync(resolve(buildDir, "index.js"), "utf-8"),
-      },
-      "index_bg.wasm": {
-        type: "wasm" as const,
-        contents: new Uint8Array(readFileSync(resolve(buildDir, "index_bg.wasm"))),
-      },
-    },
+    modules: Object.fromEntries(
+      files
+        .filter((file) => /\.(js|wasm)$/.test(file))
+        .map((file) => {
+          const contents = readFileSync(resolve(buildDir, file));
+          return [
+            file,
+            file.endsWith(".wasm")
+              ? { type: "wasm" as const, contents: new Uint8Array(contents) }
+              : { type: "esm" as const, contents: contents.toString("utf-8") },
+          ];
+        }),
+    ),
   };
 }
 
