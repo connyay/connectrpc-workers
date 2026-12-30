@@ -46,7 +46,7 @@ connectrpc-workers = { path = "." }
 multi-proto = { path = "examples/multi/proto-crate" }
 
 # Cloudflare Workers
-worker = { version = "0.9", features = ["http"] }
+worker = { version = "0.10", features = ["http"] }
 worker-macros = { version = "0.9", features = ["http"] }
 
 # ConnectRPC. `default-features = false` drops `zstd` + `streaming` (C bindings
