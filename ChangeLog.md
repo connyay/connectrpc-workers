@@ -1,5 +1,19 @@
 # connectrpc-workers Change Log
 
+## Version 0.9.0 - 2026-12-30
+
+- Bump `worker` from 0.9 to 0.10. `FetcherTransport` wraps a `worker::Fetcher`,
+  so downstream crates must move to `worker` 0.10 as well; mixing 0.9 and 0.10
+  in one dependency graph produces mismatched `Fetcher` types. The transports
+  and the MSRV (1.91) are unchanged.
+- Update `worker-build` to ^0.10 in the example wrangler configs. Workers built
+  with it no longer recover in place from a panic: by default a panic fails
+  every request in flight on the isolate, and the next request starts a new
+  one. Build with `--panic-unwind` to keep a panic to its own request.
+- `worker-build` 0.10 no longer bundles its output into a single `index.js`.
+  Wrangler bundles it by default; the multi-worker integration tests now list
+  every built module in their miniflare manifest.
+
 ## Version 0.8.0 - 2026-12-18
 
 - Bump `connectrpc` / `connectrpc-build` from 0.9 to 0.10 and raise the
