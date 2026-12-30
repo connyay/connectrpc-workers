@@ -56,12 +56,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "buffa"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b51dccc1a176916a7ae01ba0269c4684ea6c70bc741225d5d83f59f4452ac55e"
+dependencies = [
+ "base64",
+ "bytes",
+ "foldhash",
+ "hashbrown",
+ "itoa",
+ "once_cell",
+ "rustversion",
+ "serde",
+ "serde_json",
+ "smoothutf8",
+ "thiserror",
+]
+
+[[package]]
 name = "buffa-codegen"
 version = "0.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bb4bea10ef85ea3d06a20412c67cb612527feb25f33367eab850139441fb5dd9"
 dependencies = [
- "buffa",
+ "buffa 0.9.2",
  "buffa-descriptor",
  "prettyplease",
  "proc-macro2",
@@ -76,7 +95,7 @@ version = "0.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2b7dd79a6898e70dac8adae959c8ad2cae51ed96397935c91c996280cedcb55e"
 dependencies = [
- "buffa",
+ "buffa 0.9.2",
  "rustversion",
  "serde",
  "serde_json",
@@ -122,7 +141,7 @@ checksum = "179d899e8b2aa52194add45e0b7e66d6e47dfd46f56233c37b1b5770876cbf1e"
 dependencies = [
  "async-trait",
  "base64",
- "buffa",
+ "buffa 0.9.2",
  "bytes",
  "flate2",
  "futures",
@@ -149,7 +168,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "029b83b8982dffe347ff15e423636a310a08472b9d2893339625bc76c3663e14"
 dependencies = [
  "anyhow",
- "buffa",
+ "buffa 0.9.2",
  "buffa-codegen",
  "connectrpc-codegen",
  "tempfile",
@@ -162,7 +181,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9c7c7da717d03412c04410a7ae7df484a0bbb6924bd61ec99ce81057889b06f6"
 dependencies = [
  "anyhow",
- "buffa",
+ "buffa 0.9.2",
  "buffa-codegen",
  "heck",
  "prettyplease",
@@ -197,7 +216,7 @@ dependencies = [
 name = "echo-do-worker"
 version = "0.1.0"
 dependencies = [
- "buffa",
+ "buffa 0.10.0",
  "connectrpc",
  "futures",
  "http",
@@ -212,7 +231,7 @@ dependencies = [
 name = "echo-worker"
 version = "0.1.0"
 dependencies = [
- "buffa",
+ "buffa 0.10.0",
  "connectrpc",
  "futures",
  "http",
@@ -354,7 +373,7 @@ dependencies = [
 name = "gateway-worker"
 version = "0.1.0"
 dependencies = [
- "buffa",
+ "buffa 0.10.0",
  "connectrpc",
  "connectrpc-workers",
  "http",
@@ -579,7 +598,7 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 name = "multi-proto"
 version = "0.1.0"
 dependencies = [
- "buffa",
+ "buffa 0.10.0",
  "bytes",
  "connectrpc",
  "connectrpc-build",
