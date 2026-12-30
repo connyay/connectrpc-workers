@@ -57,7 +57,7 @@ worker-macros = { version = "0.9", features = ["http"] }
 # rejected with HTTP 415.
 connectrpc = { version = "0.10", default-features = false, features = ["gzip", "json"] }
 
-buffa = { version = "0.10.0", features = ["json"] }
+buffa = { version = "0.9.2", features = ["json"] }
 
 http = "1"
 http-body = "1"
