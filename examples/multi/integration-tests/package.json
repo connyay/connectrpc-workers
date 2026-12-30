@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "generate": "buf generate",
-    "prebuild:workers": "cargo install -q worker-build@^0.9",
+    "prebuild:workers": "cargo install -q worker-build@^0.10",
     "build:echo": "cd ../echo-worker && worker-build --release",
     "build:echo-do": "cd ../echo-do-worker && worker-build --release",
     "build:gateway": "cd ../gateway-worker && worker-build --release",
