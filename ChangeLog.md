@@ -1,5 +1,23 @@
 # connectrpc-workers Change Log
 
+## Unreleased
+
+- Add `connectrpc_workers::websocket` behind the new `websocket` feature
+  (off by default, experimental). It serves Connect client- and
+  bidi-streaming RPCs over WebSocket from a Durable Object through the
+  WebSocket Hibernation API, so that an object with idle streams can leave
+  memory while its connections stay open. A stream is written as events
+  (`HibernatingStream`: `on_open`, `on_message`, `on_client_end`,
+  `on_cancel`) and served by a `HibernatingServer` from the object's `fetch`
+  and `websocket_*` handlers. Stock Connect clients work unchanged;
+  `@connectrpc/connect-web` needs 2.4 or later.
+- Not supported there yet: deadlines (a call with a timeout is refused with
+  `unimplemented`), keep-alive Pings, response headers and trailers, and more
+  than one streaming procedure per object.
+- Add the `chat-do-worker` example, a chat room per Durable Object, with
+  integration tests that drive it from `@connectrpc/connect-web` and evict
+  the object mid-stream.
+
 ## Version 0.9.0 - 2026-12-30
 
 - Bump `worker` from 0.9 to 0.10. `FetcherTransport` wraps a `worker::Fetcher`,

@@ -12,6 +12,9 @@
 //! * [`FetchTransport`] wraps the global [`worker::Fetch`] for arbitrary
 //!   `http://` / `https://` URLs.
 //!
+//! With the `websocket` feature, the [`websocket`] module also serves Connect
+//! streaming RPCs from a Durable Object over hibernating WebSockets.
+//!
 //! # Sendness
 //!
 //! `ClientTransport` requires `Send + Sync + 'static` on the type and a
@@ -41,6 +44,9 @@
 //! let client = EchoServiceClient::new(transport, config);
 //! let resp = client.echo(EchoRequest { message: "hi".into() }).await?;
 //! ```
+
+#[cfg(feature = "websocket")]
+pub mod websocket;
 
 use connectrpc::client::{BoxFuture, ClientBody, ClientTransport};
 use http::uri::{Authority, PathAndQuery, Scheme};
