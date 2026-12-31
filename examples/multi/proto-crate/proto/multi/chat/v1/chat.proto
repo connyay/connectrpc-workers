@@ -1,0 +1,37 @@
+syntax = "proto3";
+
+package multi.chat.v1;
+
+// A chat room, hosted by one `ChatRoom` Durable Object per room in
+// `chat-do-worker` and served over hibernating WebSockets.
+service ChatService {
+  // Bidi streaming: every message a member sends reaches every member of
+  // the room, the sender included.
+  rpc Join(stream JoinRequest) returns (stream JoinResponse);
+}
+
+message JoinRequest {
+  string text = 1;
+}
+
+message JoinResponse {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    // `from` joined the room.
+    KIND_JOINED = 1;
+    // `from` said `text`.
+    KIND_SAID = 2;
+    // `from` left the room.
+    KIND_LEFT = 3;
+  }
+
+  Kind kind = 1;
+  string from = 2;
+  string text = 3;
+  // How many messages `from` has sent on its stream. Kept with the
+  // connection, so it carries on counting after the room hibernates.
+  uint32 sent = 4;
+  // How many messages the room has handled since it was last built. Kept in
+  // the object's memory, so it starts over after the room hibernates.
+  uint32 handled_in_memory = 5;
+}

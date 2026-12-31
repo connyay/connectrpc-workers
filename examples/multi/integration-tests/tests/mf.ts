@@ -3,9 +3,12 @@
  *   - `gateway-worker` → `echo-worker` via a service binding (`ECHO`)
  *   - `gateway-worker` → `echo-do-worker` via a DO namespace binding (`ECHO_DO`)
  *   - `echo-do-worker` hosts the `EchoDO` Durable Object class
+ *   - `chat-do-worker` hosts the `ChatRoom` Durable Object class, which
+ *     serves a bidi-streaming RPC over hibernating WebSockets
  *
  * Tests dispatch fetches at the gateway; its handlers internally call the
- * upstream echo services using the Rust `FetcherTransport`.
+ * upstream echo services using the Rust `FetcherTransport`. The chat tests
+ * connect to `chat-do-worker` directly.
  */
 
 import { Miniflare } from "miniflare";
@@ -89,9 +92,35 @@ export const mf = new Miniflare({
         },
       },
     },
+    {
+      config: {
+        name: "chat-do-worker",
+        compatibilityDate,
+        manifest: loadWorker("chat-do-worker"),
+        // Matches the `new_sqlite_classes` migration in wrangler.toml.
+        exports: {
+          ChatRoom: { type: "durable-object", storage: "sqlite" },
+        },
+        env: {
+          CHAT_ROOM: {
+            type: "durable-object",
+            worker: "chat-do-worker",
+            exportName: "ChatRoom",
+          },
+        },
+      },
+      // connect-web opens a streaming RPC with the global `WebSocket`, which
+      // takes a URL and nothing else, so this worker needs a port of its own.
+      dev: { unsafeDirectSockets: [{}] },
+    },
   ],
 });
 
 // `mf.ready` resolves once the gateway (the first worker) is bound to a
 // localhost port. `dispatchFetch` always targets that first worker.
 export const mfUrl = (await mf.ready).toString().replace(/\/$/, "");
+
+/** Where `chat-do-worker` listens, without going through the gateway. */
+export const chatUrl = (await mf.unsafeGetDirectURL("chat-do-worker"))
+  .toString()
+  .replace(/\/$/, "");

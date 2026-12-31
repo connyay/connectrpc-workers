@@ -70,6 +70,67 @@ nothing is ever actually moved across threads.
   fetch isn't exercised in the example repo, so verify it yourself
   before depending on it.
 
+## Streaming RPCs on a hibernating Durable Object (experimental)
+
+Behind the `websocket` feature, `connectrpc_workers::websocket` serves
+Connect's [WebSocket streaming] from a Durable Object through the
+[WebSocket Hibernation API]. A browser calls a client- or bidi-streaming
+RPC with a stock Connect client (`@connectrpc/connect-web` 2.4 or later),
+and the object leaves memory whenever its streams are idle. The sockets
+stay connected at the edge, and the next message builds the object again.
+
+[WebSocket streaming]: https://connectrpc.com/docs/protocol#websocket-streaming
+[WebSocket Hibernation API]: https://developers.cloudflare.com/durable-objects/best-practices/websockets/
+
+```bash
+cargo add connectrpc-workers --features websocket
+```
+
+A generated streaming handler is one `async fn` that lives as long as its
+stream, which hibernation would discard along with the object's memory.
+So a hibernating stream is written as events instead:
+
+```rust
+use connectrpc_workers::websocket::{Connection, HibernatingServer, HibernatingStream};
+
+impl HibernatingStream for ChatRoom {
+    const PROCEDURE: &'static str = "chat.v1.ChatService/Join";
+    type Request = JoinRequest;
+    type Response = JoinResponse;
+    type State = Member; // kept with the connection, across hibernation
+
+    async fn on_message(
+        &self,
+        conn: &Connection<'_, Self>,
+        request: JoinRequest,
+    ) -> Result<(), ConnectError> {
+        let said = JoinResponse { text: request.text, ..Default::default() };
+        conn.send(&said)?;
+        for peer in conn.peers() {
+            let _ = peer.send(&said);
+        }
+        Ok(())
+    }
+}
+```
+
+The Durable Object hands its `fetch` and `websocket_*` events to a
+`HibernatingServer`; the [module docs] show the whole wiring, and
+[`examples/multi/chat-do-worker`](examples/multi/chat-do-worker/) is a
+chat room built this way.
+
+[module docs]: https://docs.rs/connectrpc-workers/latest/connectrpc_workers/websocket/
+
+What it does not do yet:
+
+- Deadlines. A call with a timeout is refused with `unimplemented`,
+  because enforcing one needs a timer, and a pending timer keeps the
+  object awake.
+- Keep-alive Pings, for the same reason. The runtime answers a client's
+  Pings without waking the object.
+- Response headers and trailers.
+- More than one streaming procedure per object.
+
 ## End-to-end example
 
 [`examples/multi/`](examples/multi/) ships two Rust workers (a gateway

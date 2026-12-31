@@ -1,0 +1,203 @@
+//! A chat room per Durable Object, serving `ChatService.Join` (a
+//! bidi-streaming RPC) over hibernating WebSockets.
+//!
+//! A browser calls `Join` with a stock Connect client. The room holds every
+//! member's stream open, and still leaves memory whenever the room is quiet:
+//! the sockets stay connected at the edge, and the next message builds the
+//! object again. So nothing about a member lives in the struct below. Who a
+//! stream belongs to is stored with its connection, and the roster is simply
+//! the set of open connections.
+//!
+//! The outer `#[event(fetch)]` handler picks the room from a routing prefix
+//! (`/rooms/<room>/multi.chat.v1.ChatService/Join`) and forwards the
+//! handshake to its object.
+
+use std::cell::Cell;
+
+use connectrpc::ConnectError;
+use connectrpc_workers::websocket::{
+    Connection, HibernatingServer, HibernatingStream, WebSocketConfig,
+};
+use http::HeaderMap;
+use serde::{Deserialize, Serialize};
+use worker::{
+    Context, DurableObject, Env, Request, Response, State, WebSocket, WebSocketIncomingMessage,
+    durable_object, event,
+};
+
+use multi_proto::chat::v1::join_response::Kind;
+use multi_proto::chat::v1::{JoinRequest, JoinResponse};
+
+/// The request header a member names itself with. A browser cannot set
+/// headers on a WebSocket handshake, so the client sends it as metadata, and
+/// the server must list it to accept it.
+const NAME_HEADER: &str = "x-chat-name";
+
+/// What a member's connection remembers across hibernation.
+#[derive(Serialize, Deserialize)]
+pub struct Member {
+    name: String,
+    /// Messages this member has sent.
+    sent: u32,
+}
+
+#[durable_object]
+pub struct ChatRoom {
+    state: State,
+    config: WebSocketConfig,
+    /// Messages handled since this instance was built. It is here to show
+    /// what hibernation does to memory: it starts over, where `Member::sent`
+    /// does not.
+    handled: Cell<u32>,
+}
+
+impl ChatRoom {
+    fn server(&self) -> HibernatingServer<'_, Self> {
+        HibernatingServer::new(&self.state, self).with_config(&self.config)
+    }
+
+    /// Send `event` to every member of the room, `conn`'s included while its
+    /// stream is open.
+    fn broadcast(conn: &Connection<'_, Self>, event: &JoinResponse) {
+        // A member whose connection just dropped fails to receive; that is
+        // its own stream's end, not a reason to fail this one.
+        let _ = conn.send(event);
+        for peer in conn.peers() {
+            let _ = peer.send(event);
+        }
+    }
+}
+
+impl HibernatingStream for ChatRoom {
+    const PROCEDURE: &'static str = "multi.chat.v1.ChatService/Join";
+    type Request = JoinRequest;
+    type Response = JoinResponse;
+    type State = Member;
+
+    async fn on_open(
+        &self,
+        conn: &Connection<'_, Self>,
+        headers: &HeaderMap,
+    ) -> Result<(), ConnectError> {
+        let name = headers
+            .get(NAME_HEADER)
+            .and_then(|name| name.to_str().ok())
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| {
+                ConnectError::invalid_argument(format!("set the {NAME_HEADER} header to join"))
+            })?;
+        conn.set_state(&Member {
+            name: name.to_owned(),
+            sent: 0,
+        })?;
+        Self::broadcast(
+            conn,
+            &JoinResponse {
+                kind: Kind::KIND_JOINED.into(),
+                from: name.to_owned(),
+                ..Default::default()
+            },
+        );
+        Ok(())
+    }
+
+    async fn on_message(
+        &self,
+        conn: &Connection<'_, Self>,
+        request: JoinRequest,
+    ) -> Result<(), ConnectError> {
+        let mut member = conn
+            .state()?
+            .ok_or_else(|| ConnectError::internal("the connection has no member"))?;
+        member.sent += 1;
+        conn.set_state(&member)?;
+        self.handled.set(self.handled.get() + 1);
+        Self::broadcast(
+            conn,
+            &JoinResponse {
+                kind: Kind::KIND_SAID.into(),
+                from: member.name,
+                text: request.text,
+                sent: member.sent,
+                handled_in_memory: self.handled.get(),
+                ..Default::default()
+            },
+        );
+        Ok(())
+    }
+
+    async fn on_client_end(&self, conn: &Connection<'_, Self>) -> Result<(), ConnectError> {
+        // End the leaver's stream first, so that the notice goes to the
+        // others only.
+        conn.finish()?;
+        self.on_cancel(conn).await;
+        Ok(())
+    }
+
+    async fn on_cancel(&self, conn: &Connection<'_, Self>) {
+        let Ok(Some(member)) = conn.state() else {
+            return;
+        };
+        Self::broadcast(
+            conn,
+            &JoinResponse {
+                kind: Kind::KIND_LEFT.into(),
+                from: member.name,
+                ..Default::default()
+            },
+        );
+    }
+}
+
+impl DurableObject for ChatRoom {
+    fn new(state: State, _env: Env) -> Self {
+        Self {
+            state,
+            config: WebSocketConfig::new().with_allowed_headers([NAME_HEADER]),
+            handled: Cell::new(0),
+        }
+    }
+
+    async fn fetch(&self, req: Request) -> worker::Result<Response> {
+        self.server().accept(&req)
+    }
+
+    async fn websocket_message(
+        &self,
+        ws: WebSocket,
+        message: WebSocketIncomingMessage,
+    ) -> worker::Result<()> {
+        self.server().message(ws, message).await
+    }
+
+    async fn websocket_close(
+        &self,
+        ws: WebSocket,
+        code: usize,
+        reason: String,
+        was_clean: bool,
+    ) -> worker::Result<()> {
+        self.server().close(ws, code, reason, was_clean).await
+    }
+
+    async fn websocket_error(&self, ws: WebSocket, error: worker::Error) -> worker::Result<()> {
+        self.server().error(ws, error).await
+    }
+}
+
+/// Routes `/rooms/<room>/…` to that room's object. The request and response
+/// stay `worker` types: converting to `http` types would drop the WebSocket
+/// from the `101` response.
+#[event(fetch, respond_with_errors)]
+async fn fetch(req: Request, env: Env, _ctx: Context) -> worker::Result<Response> {
+    let url = req.url()?;
+    let room = url.path_segments().and_then(|mut segments| {
+        let (prefix, room) = (segments.next()?, segments.next()?);
+        (prefix == "rooms" && !room.is_empty()).then(|| room.to_owned())
+    });
+    let Some(room) = room else {
+        return Response::error("no such room; use /rooms/<room>/", 404);
+    };
+    let stub = env.durable_object("CHAT_ROOM")?.get_by_name(&room)?;
+    stub.fetch_with_request(req).await
+}
