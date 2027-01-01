@@ -28,6 +28,11 @@
 - `on_cancel` is called once for every open stream that the handler did not
   end itself, also when one of its methods returned an error, so it is the
   place to clean up what a stream kept outside its connection.
+- The events of one stream are handled one at a time, in the order they
+  arrive, also when a method awaits. No message reaches the handler, and no
+  other stream sees the connection among its `peers`, before `on_open` has
+  accepted it. The object keeps a `Turns` in a field for this, and lends it
+  to `HibernatingServer::new`.
 - Not supported there yet: deadlines (a call with a timeout is refused with
   `unimplemented`), keep-alive Pings, response headers and trailers, and more
   than one streaming procedure per object.

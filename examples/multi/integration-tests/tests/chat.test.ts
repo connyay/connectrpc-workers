@@ -14,7 +14,7 @@ import { fromBinary, type MessageInitShape } from "@bufbuild/protobuf";
 import { Code, ConnectError, createClient } from "@connectrpc/connect";
 import { createConnectTransport } from "@connectrpc/connect-web";
 
-import { chatUrl, echoDoUrl, mf } from "./mf";
+import { chatUrl, echoDoUrl, mf, screenedChatUrl } from "./mf";
 import { EchoService } from "../gen/multi/echo/v1/echo_pb.js";
 import {
   ChatService,
@@ -66,6 +66,8 @@ afterEach(() => {
 });
 
 interface JoinOptions {
+  /** The worker to call, `chat-do-worker` by default. */
+  url?: string;
   /** Sent as the `x-chat-name` request header. */
   name?: string;
   headers?: Record<string, string>;
@@ -80,7 +82,7 @@ function join(room: string, opts: JoinOptions = {}) {
     ChatService,
     createConnectTransport({
       // The routing prefix picks the room; connect-web appends the procedure.
-      baseUrl: `${chatUrl}/rooms/${room}`,
+      baseUrl: `${opts.url ?? chatUrl}/rooms/${room}`,
       useBinaryFormat: opts.useBinaryFormat ?? true,
     }),
   );
@@ -129,10 +131,24 @@ const evict = (room: string) =>
     webSockets: "hibernate",
   });
 
-/** Expires a room through its binding; the route is not public. */
-const expire = async (room: string) => {
+/** POSTs to a room through its binding, for routes that are not public. */
+const postToRoom = async (room: string, path: string, body?: string) => {
   const rooms = await mf.getDurableObjectNamespace("CHAT_ROOM", "chat-do-worker");
-  return rooms.getByName(room).fetch("http://object/expire", { method: "POST" });
+  return rooms.getByName(room).fetch(`http://object${path}`, { method: "POST", body });
+};
+
+const expire = (room: string) => postToRoom(room, "/expire");
+
+/** A procedure the rooms do not serve. */
+const TALK = "multi.chat.v1.ChatService/Talk";
+
+/**
+ * Makes the room's streams ones that were opened for `TALK`, and evicts it,
+ * as a deploy that changed the RPC it serves would.
+ */
+const reassign = async (room: string) => {
+  expect((await postToRoom(room, "/reassign", TALK)).ok).toBe(true);
+  await evict(room);
 };
 
 /** Opens a bare WebSocket that records what it receives. */
@@ -355,7 +371,43 @@ describe("ChatService.join (bidi streaming over a hibernating WebSocket)", () =>
     });
   });
 
-  // The test above evicts by force, which shows that a stream survives. This
+  it("ends a stream that was opened for a procedure it no longer serves", async () => {
+    const room = newRoom();
+    const old = await joined(room, "old");
+    await reassign(room);
+
+    const watcher = await joined(room, "watcher");
+    old.say("hello");
+    // Nor was the old stream told that the watcher joined: that would be the
+    // first thing it reads.
+    await expect(old.next()).rejects.toMatchObject({
+      code: Code.Unimplemented,
+      rawMessage: expect.stringContaining(TALK),
+    });
+    // Had the handler seen the message, or canceled a stream that is not its
+    // own, the watcher would read that here.
+    watcher.say("still here");
+    expect(await watcher.next()).toMatchObject({ from: "watcher", text: "still here" });
+  });
+
+  it("does not cancel a stream that was opened for a procedure it no longer serves", async () => {
+    const room = newRoom();
+    const { ws, messages, closed } = await openRaw(
+      `${chatUrl}/rooms/${room}/${JOIN}?name=old`,
+    );
+    ws.send("M[]");
+    // `M`, and the member's own arrival notice.
+    await expect.poll(() => messages.length).toBe(2);
+    await reassign(room);
+
+    const watcher = await joined(room, "watcher");
+    ws.close(1000);
+    expect(await closed).toBe(1000);
+    watcher.say("still here");
+    expect(await watcher.next()).toMatchObject({ from: "watcher", text: "still here" });
+  });
+
+  // The tests above evict by force, which shows that a stream survives. This
   // one shows that an open stream does not keep the object awake: workerd
   // hibernates an object that has been idle for ten seconds, unless a timer
   // or pending I/O holds it in memory.
@@ -368,6 +420,32 @@ describe("ChatService.join (bidi streaming over a hibernating WebSocket)", () =>
 
     ada.say("after");
     expect(await ada.next()).toMatchObject({ sent: 2, handledInMemory: 1 });
+  });
+});
+
+// The runtime delivers a socket's next message while the handler of the last
+// one awaits anything but storage, and connect-web sends its messages without
+// waiting for the call to be accepted.
+describe("ChatService.join with handlers that await another Worker", () => {
+  it("holds messages back until a slow on_open has let the stream in", async () => {
+    const member = join(newRoom(), { url: screenedChatUrl, name: "slow" });
+    member.say("one");
+    member.say("two");
+    member.end();
+    expect(await member.next()).toMatchObject({ kind: Kind.JOINED, from: "slow" });
+    expect(await member.next()).toMatchObject({ text: "one", sent: 1 });
+    expect(await member.next()).toMatchObject({ text: "two", sent: 2 });
+    expect(await member.ended()).toBe(true);
+  });
+
+  it("answers a slow message before the next one and the half-close", async () => {
+    const ada = await joined(newRoom(), "ada", { url: screenedChatUrl });
+    ada.say("a slow one");
+    ada.say("two");
+    ada.end();
+    expect(await ada.next()).toMatchObject({ text: "a slow one", sent: 1 });
+    expect(await ada.next()).toMatchObject({ text: "two", sent: 2 });
+    expect(await ada.ended()).toBe(true);
   });
 });
 
@@ -491,13 +569,17 @@ const endError = (message: string | Uint8Array | undefined) => {
 
 describe("ChatService.join wire protocol", () => {
   it("reports a procedure it does not serve in-band, where a browser can read it", async () => {
-    const { messages, code } = await rawStream(
-      `/rooms/${newRoom()}/multi.chat.v1.ChatService/Leave`,
-      () => {},
+    const { ws, messages, closed } = await openRaw(
+      `${chatUrl}/rooms/${newRoom()}/multi.chat.v1.ChatService/Leave`,
     );
+    await expect.poll(() => messages.length).toBe(2);
     expect(messages[0]).toBe("M[]");
     expect(endError(messages[1]).code).toBe("unimplemented");
-    expect(code).toBe(1000);
+    // The Close is the client's to send: one it never answered would keep the
+    // room awake.
+    expect(ws.readyState).toBe(WebSocket.OPEN);
+    ws.close(1000);
+    expect(await closed).toBe(1000);
   });
 
   it("fails a stream whose first message is not M", async () => {

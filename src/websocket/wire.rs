@@ -39,7 +39,6 @@ pub(crate) mod close {
     pub(crate) const NORMAL: u16 = 1000;
     pub(crate) const PROTOCOL_ERROR: u16 = 1002;
     pub(crate) const TOO_LARGE: u16 = 1009;
-    pub(crate) const INTERNAL: u16 = 1011;
 }
 
 /// Why a stream fails: the error its `S` reports and the close code that
