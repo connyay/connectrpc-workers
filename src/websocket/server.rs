@@ -5,12 +5,14 @@
 //! Nothing is kept in memory between events. What a connection needs across
 //! hibernation is its [`Attachment`], which the runtime stores with the
 //! socket; every operation reads it first, so a stale copy is never acted on.
+//! While an event is in progress, the stream's next ones wait their turn in
+//! the object's [`Turns`].
 
 use std::marker::PhantomData;
 
 use connectrpc::codec::{self, JsonDeserialize};
 use connectrpc::{ConnectError, StreamType};
-use http::{HeaderMap, HeaderName, HeaderValue};
+use http::HeaderValue;
 use serde::{Deserialize, Serialize};
 use worker::{
     Method, Request, Response, ResponseBuilder, State, WebSocket, WebSocketIncomingMessage,
@@ -18,6 +20,7 @@ use worker::{
 };
 
 use super::handshake::{self, Plan};
+use super::turn::Turns;
 use super::wire::{self, ClientMessage, Codec, Frame, WireError, close};
 use super::{HibernatingStream, WebSocketConfig};
 
@@ -36,6 +39,9 @@ static DEFAULT_CONFIG: WebSocketConfig = WebSocketConfig::new();
 enum Phase {
     /// Upgraded; the client's `M` has not arrived.
     AwaitingMetadata,
+    /// `on_open` is deciding about the stream. It may send, but the object's
+    /// other streams must not reach a client it may yet turn away.
+    Opening,
     /// Both sides may send messages.
     Open,
     /// The client sent `C`; the server may still send.
@@ -48,9 +54,14 @@ enum Phase {
 }
 
 impl Phase {
-    /// Whether the handler has seen the stream open and not yet end, which
-    /// is also when the server may send a `B`.
+    /// Whether the handler has seen the stream and not yet its end, which is
+    /// also when the server may send a `B`.
     fn is_live(self) -> bool {
+        self == Self::Opening || self.is_open()
+    }
+
+    /// Whether `on_open` let the stream in and it has not ended.
+    fn is_open(self) -> bool {
         matches!(self, Self::Open | Self::ClientDone)
     }
 }
@@ -81,6 +92,12 @@ impl Attachment {
         ws.deserialize_attachment::<Self>().ok().flatten()
     }
 
+    /// Whether the stream is one of `H`'s. A deploy may have changed the
+    /// procedure the object serves since the stream opened.
+    fn serves<H: HibernatingStream>(&self) -> bool {
+        self.procedure == procedure::<H>()
+    }
+
     fn write(&self, ws: &WebSocket) -> worker::Result<()> {
         ws.serialize_attachment(self)
     }
@@ -105,13 +122,17 @@ impl Attachment {
 /// handlers. See the [module documentation](super) for the whole wiring.
 pub struct HibernatingServer<'a, H> {
     state: &'a State,
+    turns: &'a Turns,
     handler: &'a H,
     config: &'a WebSocketConfig,
 }
 
 impl<'a, H: HibernatingStream> HibernatingServer<'a, H> {
     /// A server for `handler`'s stream on the object that owns `state`.
-    pub fn new(state: &'a State, handler: &'a H) -> Self {
+    ///
+    /// `turns` is what keeps a stream's events in order. It has to be the
+    /// same one for all of the object's events, so keep it in a field.
+    pub fn new(state: &'a State, turns: &'a Turns, handler: &'a H) -> Self {
         const {
             assert!(
                 matches!(
@@ -123,6 +144,7 @@ impl<'a, H: HibernatingStream> HibernatingServer<'a, H> {
         }
         Self {
             state,
+            turns,
             handler,
             config: &DEFAULT_CONFIG,
         }
@@ -140,9 +162,11 @@ impl<'a, H: HibernatingStream> HibernatingServer<'a, H> {
     /// The response is the `101` that opens the stream, or an HTTP error for
     /// a request that is no acceptable handshake: `426` if it is not a
     /// WebSocket upgrade, `403` from a foreign origin, `400` without a
-    /// `connectrpc.1` subprotocol. A handshake for another procedure, or one
-    /// with a deadline, is accepted and its RPC ended at once with an error,
-    /// which a browser can read where it could not read a status.
+    /// `connectrpc.1` subprotocol, `503` if the object already holds all the
+    /// WebSockets it can. A handshake for another procedure, or one with a
+    /// deadline, is accepted and its RPC ended at once with an error, which a
+    /// browser can read where it could not read a status. The client then
+    /// closes the WebSocket.
     pub fn accept(&self, req: &Request) -> worker::Result<Response> {
         self.answer(req, None)
     }
@@ -162,7 +186,7 @@ impl<'a, H: HibernatingStream> HibernatingServer<'a, H> {
 
     fn answer(&self, req: &Request, state: Option<String>) -> worker::Result<Response> {
         let url = req.url()?;
-        let mut headers = header_map(req.headers());
+        let mut headers = handshake::header_map(req.headers().entries());
         if !headers.contains_key(http::header::HOST) {
             // The origin check compares against `Host`.
             let authority = match (url.host_str(), url.port()) {
@@ -180,67 +204,97 @@ impl<'a, H: HibernatingStream> HibernatingServer<'a, H> {
             query: url.query(),
             headers: &headers,
         };
-        match handshake::plan(self.config, procedure::<H>(), &request) {
-            Plan::Reject { status, message } => Response::error(message, status),
-            Plan::Refuse { subprotocol, error } => {
-                let pair = WebSocketPair::new()?;
-                // This socket is done before the client has it, so it never
-                // needs to hibernate, and is accepted the ordinary way. When
-                // it was accepted for hibernation, workerd kept the client
-                // waiting ten seconds for the connection to end after a
-                // close sent ahead of the `101`.
-                pair.server.accept()?;
-                send_end(
-                    &pair.server,
-                    Phase::AwaitingMetadata,
-                    &wire::end_stream(Some(&error)),
-                    Some(close::NORMAL),
-                )?;
-                switching_protocols(pair.client, &subprotocol)
-            }
-            Plan::Accept {
-                subprotocol,
-                codec,
-                headers,
-            } => {
-                let pair = WebSocketPair::new()?;
-                self.state.accept_websocket_with_tags(&pair.server, &[TAG]);
-                let attachment = Attachment {
-                    connectrpc: ATTACHMENT_VERSION,
-                    id: new_id(),
-                    procedure: procedure::<H>().to_owned(),
+        let (subprotocol, codec, rpc) =
+            match handshake::plan(self.config, procedure::<H>(), &request) {
+                Plan::Reject { status, message } => return Response::error(message, status),
+                Plan::Upgrade {
+                    subprotocol,
                     codec,
-                    phase: Phase::AwaitingMetadata,
-                    headers,
-                    state,
-                };
-                if attachment.write(&pair.server).is_err() {
-                    // The runtime caps an attachment at 16 KiB, which the
-                    // handshake's headers share with the handler's state.
-                    close_socket(&pair.server, close::INTERNAL);
-                    return Response::error(
-                        "the handshake is too large to hold until the stream opens",
-                        431,
-                    );
-                }
-                switching_protocols(pair.client, &subprotocol)
-            }
+                    rpc,
+                } => (subprotocol, codec, rpc),
+            };
+        // A refused stream has ended already, and nothing will read its headers
+        // or state.
+        let (phase, headers, state, refusal) = match rpc {
+            Ok(headers) => (Phase::AwaitingMetadata, headers, state, None),
+            Err(error) => (Phase::Ended, Vec::new(), None, Some(error)),
+        };
+        let pair = WebSocketPair::new()?;
+        let attachment = Attachment {
+            connectrpc: ATTACHMENT_VERSION,
+            id: new_id(),
+            procedure: procedure::<H>().to_owned(),
+            codec,
+            phase,
+            headers,
+            state,
+        };
+        // The runtime caps an attachment at 16 KiB, which the handshake's
+        // headers share with the handler's state. Find out before accepting
+        // the socket: with no client to close it, an accepted one would keep
+        // the object awake and count toward its limit.
+        if attachment.write(&pair.server).is_err() {
+            return Response::error(
+                "the handshake is too large to hold until the stream opens",
+                431,
+            );
         }
+        // A refused stream too: a socket accepted the ordinary way keeps the
+        // object awake until the client closes it.
+        //
+        // This goes through the raw binding because the runtime throws once the
+        // object holds all the WebSockets it can. `State`'s own method panics on
+        // that, which aborts the object and with it every stream it holds.
+        let accepted = self
+            .state
+            .as_raw()
+            .accept_websocket_with_tags(pair.server.as_ref(), vec![TAG.into()]);
+        if accepted.is_err() {
+            return Response::error("this object can hold no more streams", 503);
+        }
+        if let Some(error) = refusal {
+            // The client closes. It may be gone already, and a Close sent
+            // ahead of the `101` has workerd hold the connection for ten
+            // seconds more.
+            send_end(
+                &pair.server,
+                Phase::AwaitingMetadata,
+                &wire::end_stream(Some(&error)),
+                None,
+            )?;
+        }
+        switching_protocols(pair.client, &subprotocol)
     }
 
     /// Handle a message from a client. Call it from the object's
     /// `websocket_message`.
+    ///
+    /// It first waits for the stream's earlier events. A stream that was
+    /// opened for another procedure, before a deploy changed the handler's,
+    /// is ended with `unimplemented`.
     pub async fn message(
         &self,
         ws: WebSocket,
         message: WebSocketIncomingMessage,
     ) -> worker::Result<()> {
+        let Some(Attachment { id, .. }) = Attachment::read(&ws) else {
+            return Ok(());
+        };
+        let _turn = self.turns.wait(&id).await;
+        // Read again: the events before this one have changed it.
         let Some(mut attachment) = Attachment::read(&ws) else {
             return Ok(());
         };
         // Anything a client sends after `S` is discarded, not an error.
         if attachment.phase == Phase::Ended {
             return Ok(());
+        }
+        if !attachment.serves::<H>() {
+            let error = ConnectError::unimplemented(format!(
+                "this endpoint no longer serves {}",
+                attachment.procedure
+            ));
+            return end(&ws, &wire::end_stream(Some(&error)), Some(close::NORMAL));
         }
         let conn = self.connection(ws.clone(), &attachment);
         let frame = match &message {
@@ -255,20 +309,25 @@ impl<'a, H: HibernatingStream> HibernatingServer<'a, H> {
                 match handshake::effective_headers(self.config, &attachment.headers, metadata) {
                     Err(err) => Err(err),
                     Ok(headers) => {
-                        attachment.phase = Phase::Open;
+                        attachment.phase = Phase::Opening;
                         attachment.headers.clear();
                         attachment.write(&ws)?;
                         ws.send_with_str(wire::EMPTY_METADATA)?;
-                        self.handler
-                            .on_open(&conn, &headers)
-                            .await
-                            .map_err(WireError::handler)
+                        match self.handler.on_open(&conn, &headers).await {
+                            Err(err) => Err(WireError::handler(err)),
+                            Ok(()) => return record_open(&ws),
+                        }
                     }
                 }
             }
             (Phase::AwaitingMetadata, Ok(_)) => {
                 Err(WireError::protocol("the first message must be 'M'"))
             }
+            // Only if the object was lost during `on_open`, which then never
+            // let the stream in.
+            (Phase::Opening, Ok(_)) => Err(WireError::handler(ConnectError::unavailable(
+                "the stream was interrupted while it opened",
+            ))),
             (Phase::Open, Ok(ClientMessage::Body(payload))) => {
                 match decode::<H::Request>(payload, attachment.codec) {
                     Err(err) => Err(WireError::undecodable(err.message.unwrap_or_default())),
@@ -321,28 +380,41 @@ impl<'a, H: HibernatingStream> HibernatingServer<'a, H> {
         _reason: String,
         was_clean: bool,
     ) -> worker::Result<()> {
-        let Some(canceled) = self.gone(&ws) else {
-            return Ok(());
-        };
-        // Reply before the handler runs, including when this side ended the
-        // stream with only `S`. An unclean disconnect has no Close to
-        // acknowledge.
-        if was_clean {
-            let _ = ws.close(Some(close::NORMAL), None::<&str>);
-        }
-        if let Some(conn) = canceled {
-            self.handler.on_cancel(&conn).await;
-        }
+        self.gone(ws, was_clean).await;
         Ok(())
     }
 
     /// Handle a failed connection. Call it from the object's
     /// `websocket_error`.
     pub async fn error(&self, ws: WebSocket, _error: worker::Error) -> worker::Result<()> {
-        if let Some(Some(conn)) = self.gone(&ws) {
+        self.gone(ws, false).await;
+        Ok(())
+    }
+
+    /// Record that the client is gone, and cancel its stream if the handler
+    /// knows it: a close before `S` is a cancellation (Connection Closure).
+    async fn gone(&self, ws: WebSocket, was_clean: bool) {
+        let Some(mut attachment) = Attachment::read(&ws) else {
+            return;
+        };
+        let was_live = attachment.phase.is_live() && attachment.serves::<H>();
+        // Before waiting for a turn, so that a method in progress can tell.
+        // Best effort: the runtime may refuse to write to a closed socket,
+        // and `Connection::peers` leaves this one out by its id anyway.
+        let _ = attachment.mark_ended(&ws);
+        // Reply before the handler runs, including when this side ended the
+        // stream with only `S`. An unclean disconnect has no Close to
+        // acknowledge.
+        if was_clean {
+            let _ = ws.close(Some(close::NORMAL), None::<&str>);
+        }
+        if was_live {
+            let conn = self.connection(ws, &attachment);
+            // The event in progress may be setting up what `on_cancel` cleans
+            // up.
+            let _turn = self.turns.wait(conn.id()).await;
             self.handler.on_cancel(&conn).await;
         }
-        Ok(())
     }
 
     /// Whether `ws` carries one of this module's streams. An object that
@@ -353,7 +425,8 @@ impl<'a, H: HibernatingStream> HibernatingServer<'a, H> {
     }
 
     /// The open streams of this procedure on this object, to send to from
-    /// outside their own events: from an alarm, or a unary RPC.
+    /// outside their own events: from an alarm, or a unary RPC. One that is
+    /// still in [`HibernatingStream::on_open`] is not among them.
     pub fn connections(&self) -> Vec<Connection<'a, H>> {
         connections(self.state)
     }
@@ -388,25 +461,12 @@ impl<'a, H: HibernatingStream> HibernatingServer<'a, H> {
     }
 
     fn end_all(&self, status: &str) -> worker::Result<()> {
-        let procedure = procedure::<H>();
         let mut result = Ok(());
         for ws in self.state.get_websockets_with_tag(TAG) {
             // Keep the first failure, but attempt the rest of the sockets.
-            result = result.and(end_for_procedure(&ws, procedure, status));
+            result = result.and(end_for::<H>(&ws, status));
         }
         result
-    }
-
-    /// Record that the client is gone. `None` for a socket that is not this
-    /// module's. Otherwise the connection to cancel, if its stream was open:
-    /// a close before `S` is a cancellation (Connection Closure).
-    fn gone(&self, ws: &WebSocket) -> Option<Option<Connection<'a, H>>> {
-        let mut attachment = Attachment::read(ws)?;
-        let was_live = attachment.phase.is_live();
-        // Best effort: the runtime may refuse to write to a closed socket,
-        // and `Connection::peers` leaves this one out by its id anyway.
-        let _ = attachment.mark_ended(ws);
-        Some(was_live.then(|| self.connection(ws.clone(), &attachment)))
     }
 
     fn connection(&self, ws: WebSocket, attachment: &Attachment) -> Connection<'a, H> {
@@ -495,9 +555,8 @@ impl<'a, H: HibernatingStream> Connection<'a, H> {
     }
 
     fn end(&self, status: &str) -> Result<(), ConnectError> {
-        let previous = record_end(&self.ws).map_err(send_failed)?;
         let close_code = self.in_event.then_some(close::NORMAL);
-        send_end(&self.ws, previous, status, close_code).map_err(send_failed)
+        end(&self.ws, status, close_code).map_err(send_failed)
     }
 
     /// What this connection remembers, or `None` if nothing was stored.
@@ -538,7 +597,8 @@ impl<'a, H: HibernatingStream> Connection<'a, H> {
         })
     }
 
-    /// The other open streams of this procedure on this object.
+    /// The other open streams of this procedure on this object. One that is
+    /// still in [`on_open`](HibernatingStream::on_open) is not among them.
     pub fn peers(&self) -> Vec<Connection<'a, H>> {
         let mut peers = connections(self.state);
         peers.retain(|peer| peer.id != self.id);
@@ -572,7 +632,7 @@ fn send_failed(error: worker::Error) -> ConnectError {
     ConnectError::unavailable(format!("could not send to the client: {error}"))
 }
 
-/// `H`'s procedure as attachments store it, to compare them by.
+/// `H`'s procedure as attachments store it.
 fn procedure<H: HibernatingStream>() -> &'static str {
     H::SPEC.procedure.trim_start_matches('/')
 }
@@ -586,15 +646,14 @@ fn finish_status(stream_type: StreamType) -> String {
     wire::end_stream(no_response.as_ref())
 }
 
-/// Every stream of `H`'s procedure that is open for sending.
+/// Every stream of `H`'s procedure that `on_open` let in and has not ended.
 fn connections<'a, H: HibernatingStream>(state: &'a State) -> Vec<Connection<'a, H>> {
-    let procedure = procedure::<H>();
     state
         .get_websockets_with_tag(TAG)
         .into_iter()
         .filter_map(|ws| {
             let attachment = Attachment::read(&ws)?;
-            (attachment.phase.is_live() && attachment.procedure == procedure).then(|| Connection {
+            (attachment.phase.is_open() && attachment.serves::<H>()).then(|| Connection {
                 ws,
                 state,
                 id: attachment.id,
@@ -605,6 +664,17 @@ fn connections<'a, H: HibernatingStream>(state: &'a State) -> Vec<Connection<'a,
         .collect()
 }
 
+/// Record that `on_open` let the stream in, unless it has ended since.
+fn record_open(ws: &WebSocket) -> worker::Result<()> {
+    if let Some(mut attachment) = ws.deserialize_attachment::<Attachment>()?
+        && attachment.phase == Phase::Opening
+    {
+        attachment.phase = Phase::Open;
+        attachment.write(ws)?;
+    }
+    Ok(())
+}
+
 fn record_end(ws: &WebSocket) -> worker::Result<Phase> {
     match ws.deserialize_attachment::<Attachment>()? {
         Some(mut attachment) => attachment.mark_ended(ws),
@@ -612,9 +682,15 @@ fn record_end(ws: &WebSocket) -> worker::Result<Phase> {
     }
 }
 
-fn end_for_procedure(ws: &WebSocket, procedure: &str, status: &str) -> worker::Result<()> {
+/// End a stream with `status`, unless it has ended already.
+fn end(ws: &WebSocket, status: &str, close_code: Option<u16>) -> worker::Result<()> {
+    let previous = record_end(ws)?;
+    send_end(ws, previous, status, close_code)
+}
+
+fn end_for<H: HibernatingStream>(ws: &WebSocket, status: &str) -> worker::Result<()> {
     if let Some(mut attachment) = ws.deserialize_attachment::<Attachment>()?
-        && attachment.procedure == procedure
+        && attachment.serves::<H>()
     {
         let previous = attachment.mark_ended(ws)?;
         // An unreachable peer must not block retirement of the object.
@@ -661,20 +737,6 @@ fn switching_protocols(client: WebSocket, subprotocol: &str) -> worker::Result<R
         .empty())
 }
 
-/// The request's headers, without the few that `http` cannot represent.
-fn header_map(headers: &worker::Headers) -> HeaderMap {
-    let mut map = HeaderMap::new();
-    for (name, value) in headers.entries() {
-        if let (Ok(name), Ok(value)) = (
-            HeaderName::from_bytes(name.as_bytes()),
-            HeaderValue::from_str(&value),
-        ) {
-            map.append(name, value);
-        }
-    }
-    map
-}
-
 fn new_id() -> String {
     // 52 bits is what a float's fraction holds.
     let part = || (worker::js_sys::Math::random() * (1u64 << 52) as f64) as u64;
@@ -698,15 +760,26 @@ mod tests {
     #[test]
     fn a_stream_is_live_between_open_and_end() {
         assert!(!Phase::AwaitingMetadata.is_live());
+        assert!(Phase::Opening.is_live());
         assert!(Phase::Open.is_live());
         assert!(Phase::ClientDone.is_live());
         assert!(!Phase::Ended.is_live());
     }
 
     #[test]
+    fn a_stream_is_open_only_once_the_handler_let_it_in() {
+        assert!(!Phase::AwaitingMetadata.is_open());
+        assert!(!Phase::Opening.is_open());
+        assert!(Phase::Open.is_open());
+        assert!(Phase::ClientDone.is_open());
+        assert!(!Phase::Ended.is_open());
+    }
+
+    #[test]
     fn changing_phase_never_needs_more_attachment_space() {
         let phases = [
             Phase::AwaitingMetadata,
+            Phase::Opening,
             Phase::Open,
             Phase::ClientDone,
             Phase::Ended,

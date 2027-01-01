@@ -16,12 +16,12 @@ use std::cell::Cell;
 
 use connectrpc::{ConnectError, Spec};
 use connectrpc_workers::websocket::{
-    Connection, HibernatingServer, HibernatingStream, WebSocketConfig,
+    Connection, HibernatingServer, HibernatingStream, Turns, WebSocketConfig,
 };
 use http::HeaderMap;
 use serde::{Deserialize, Serialize};
 use worker::{
-    Context, DurableObject, Env, Method, Request, Response, State, WebSocket,
+    Context, DurableObject, Env, Fetcher, Method, Request, RequestInit, Response, State, WebSocket,
     WebSocketIncomingMessage, durable_object, event,
 };
 
@@ -39,21 +39,45 @@ pub struct Member {
     name: String,
     /// Messages this member has sent.
     sent: u32,
+    /// Whether the room was told that this member joined, and so needs to
+    /// hear that they left.
+    joined: bool,
 }
 
 #[durable_object]
 pub struct ChatRoom {
     state: State,
+    turns: Turns,
     config: WebSocketConfig,
     /// Messages handled since this instance was built. It is here to show
     /// what hibernation does to memory: it starts over, where `Member::sent`
     /// does not.
     handled: Cell<u32>,
+    /// Another Worker that approves names and messages, if one is bound as
+    /// `SCREENER`.
+    screener: Option<Fetcher>,
 }
 
 impl ChatRoom {
     fn server(&self) -> HibernatingServer<'_, Self> {
-        HibernatingServer::new(&self.state, self).with_config(&self.config)
+        HibernatingServer::new(&self.state, &self.turns, self).with_config(&self.config)
+    }
+
+    /// Ask the screener, if there is one, whether the room may see `text`.
+    async fn screen(&self, text: &str) -> Result<(), ConnectError> {
+        let Some(screener) = &self.screener else {
+            return Ok(());
+        };
+        let mut init = RequestInit::new();
+        init.with_method(Method::Post).with_body(Some(text.into()));
+        let verdict = screener
+            .fetch("http://screener/", Some(init))
+            .await
+            .map_err(|err| ConnectError::unavailable(format!("the screener failed: {err}")))?;
+        if !verdict.status().is_success() {
+            return Err(ConnectError::permission_denied("the screener refused this"));
+        }
+        Ok(())
     }
 
     /// Send `event` to every member of the room, `conn`'s included while its
@@ -88,9 +112,11 @@ impl HibernatingStream for ChatRoom {
             .ok_or_else(|| {
                 ConnectError::invalid_argument(format!("set the {NAME_HEADER} header to join"))
             })?;
+        self.screen(&name).await?;
         conn.set_state(&Member {
             name: name.clone(),
             sent: 0,
+            joined: true,
         })?;
         Self::broadcast(
             conn,
@@ -112,6 +138,7 @@ impl HibernatingStream for ChatRoom {
             // This ends the member's stream, and `on_cancel` tells the room.
             return Err(ConnectError::invalid_argument("a message needs some text"));
         }
+        self.screen(&request.text).await?;
         let mut member = conn
             .state()?
             .ok_or_else(|| ConnectError::internal("the connection has no member"))?;
@@ -144,6 +171,9 @@ impl HibernatingStream for ChatRoom {
         let Ok(Some(member)) = conn.state() else {
             return;
         };
+        if !member.joined {
+            return;
+        }
         Self::broadcast(
             conn,
             &JoinResponse {
@@ -156,11 +186,13 @@ impl HibernatingStream for ChatRoom {
 }
 
 impl DurableObject for ChatRoom {
-    fn new(state: State, _env: Env) -> Self {
+    fn new(state: State, env: Env) -> Self {
         Self {
             state,
+            turns: Turns::new(),
             config: WebSocketConfig::new().with_allowed_headers([NAME_HEADER]),
             handled: Cell::new(0),
+            screener: env.service("SCREENER").ok(),
         }
     }
 
@@ -174,8 +206,7 @@ impl DurableObject for ChatRoom {
         // `/rooms/<room>/…/Join?name=ada` names a member whose client sends no
         // metadata. `on_open` does not see the URL, so the name is kept here.
         let url = req.url()?;
-        // An empty query value supplies no member. If opening then fails,
-        // on_cancel must not announce a departure for someone who never joined.
+        // An empty one names nobody, which leaves it to the header.
         match url
             .query_pairs()
             .find(|(key, _)| key == "name")
@@ -186,6 +217,7 @@ impl DurableObject for ChatRoom {
                 &Member {
                     name: name.into_owned(),
                     sent: 0,
+                    joined: false,
                 },
             ),
             None => self.server().accept(&req),

@@ -20,19 +20,15 @@ pub(crate) struct Request<'a> {
 pub(crate) enum Plan {
     /// Refuse the upgrade with an HTTP status.
     Reject { status: u16, message: String },
-    /// Upgrade, then end the RPC at once with `error`. A browser can read an
-    /// `S` message but not the status of a refused handshake, so what is
-    /// wrong with the RPC itself is reported this way.
-    Refuse {
-        subprotocol: String,
-        error: ConnectError,
-    },
-    /// Upgrade and wait for the client's `M` message.
-    Accept {
+    /// Upgrade, and then see to the RPC.
+    Upgrade {
         subprotocol: String,
         codec: Codec,
-        /// The handshake headers the RPC keeps.
-        headers: Vec<(String, String)>,
+        /// The handshake headers the RPC keeps while it waits for the
+        /// client's `M`, or the error that ends it at once. A browser can
+        /// read an `S` message but not the status of a refused handshake, so
+        /// what is wrong with the RPC itself is reported this way.
+        rpc: Result<Vec<(String, String)>, ConnectError>,
     },
 }
 
@@ -63,48 +59,69 @@ pub(crate) fn plan(config: &WebSocketConfig, procedure: &str, request: &Request<
             "Sec-WebSocket-Protocol offers no supported connectrpc.1 codec",
         );
     };
-    let refuse = |error| Plan::Refuse {
-        subprotocol: subprotocol.clone(),
-        error,
-    };
+    Plan::Upgrade {
+        subprotocol,
+        codec,
+        rpc: accept_rpc(procedure, request),
+    }
+}
+
+/// The headers to keep for an RPC that may go on, or why it may not.
+fn accept_rpc(
+    procedure: &str,
+    request: &Request<'_>,
+) -> Result<Vec<(String, String)>, ConnectError> {
     let requested = procedure_of(request.path);
     if requested != Some(procedure) {
-        return refuse(ConnectError::unimplemented(format!(
+        return Err(ConnectError::unimplemented(format!(
             "this endpoint does not serve {}",
             requested.unwrap_or(request.path)
         )));
     }
-    match wire::parse_timeout_param(request.query) {
-        Err(error) => return refuse(error),
-        Ok(Some(0)) => {
-            return refuse(ConnectError::deadline_exceeded(
+    match wire::parse_timeout_param(request.query)? {
+        Some(0) => {
+            return Err(ConnectError::deadline_exceeded(
                 "the client's deadline was zero",
             ));
         }
         // A deadline needs a timer, and a pending timer keeps the object from
         // hibernating. Refusing is honest; ignoring it would let the client
         // believe the server enforces it.
-        Ok(Some(_)) => {
-            return refuse(ConnectError::unimplemented(format!(
+        Some(_) => {
+            return Err(ConnectError::unimplemented(format!(
                 "hibernating streams do not support deadlines; call without {}",
                 wire::TIMEOUT_PARAM
             )));
         }
-        Ok(None) => {}
+        None => {}
     }
-    let headers = request
-        .headers
-        .iter()
-        .filter(|(name, _)| !wire::is_connection_header(name.as_str()))
+    Ok(header_pairs(request.headers)
+        .filter(|(name, _)| !wire::is_connection_header(name))
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .collect())
+}
+
+/// Headers from their text, without the few that `http` cannot represent.
+/// Any UTF-8 will do: `HeaderValue::from_str` and `to_str` refuse the
+/// non-ASCII text a cookie may hold.
+pub(crate) fn header_map(
+    pairs: impl IntoIterator<Item = (impl AsRef<str>, impl AsRef<str>)>,
+) -> HeaderMap {
+    pairs
+        .into_iter()
         .filter_map(|(name, value)| {
-            Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned()))
+            let name = HeaderName::from_bytes(name.as_ref().as_bytes()).ok()?;
+            let value = HeaderValue::from_bytes(value.as_ref().as_bytes()).ok()?;
+            Some((name, value))
         })
-        .collect();
-    Plan::Accept {
-        subprotocol,
-        codec,
-        headers,
-    }
+        .collect()
+}
+
+/// The reverse of [`header_map`].
+fn header_pairs(headers: &HeaderMap) -> impl Iterator<Item = (&str, &str)> {
+    headers
+        .iter()
+        .filter_map(|(name, value)| Some((name.as_str(), str::from_utf8(value.as_bytes()).ok()?)))
 }
 
 /// The `Service/Method` a path names: its last two segments, so that a
@@ -160,19 +177,9 @@ pub(crate) fn effective_headers(
             named.join(", ")
         )));
     }
-    let mut headers = HeaderMap::new();
-    for (name, value) in handshake {
-        let (Ok(name), Ok(value)) = (
-            HeaderName::from_bytes(name.as_bytes()),
-            HeaderValue::from_str(value),
-        ) else {
-            continue;
-        };
-        if metadata.iter().all(|(key, _)| *key != name) {
-            headers.append(name, value);
-        }
-    }
+    let mut headers = header_map(handshake.iter().map(|(name, value)| (name, value)));
     for (name, values) in metadata {
+        headers.remove(&name);
         for value in values {
             headers.append(name.clone(), value);
         }
@@ -225,8 +232,13 @@ mod tests {
 
     fn refused(plan: Plan) -> ConnectError {
         match plan {
-            Plan::Refuse { subprotocol, error } => {
+            Plan::Upgrade {
+                subprotocol,
+                codec,
+                rpc: Err(error),
+            } => {
                 assert_eq!(subprotocol, "connectrpc.1+proto");
+                assert_eq!(codec, Codec::Proto);
                 error
             }
             other => panic!("expected an in-band refusal, got {other:?}"),
@@ -236,10 +248,10 @@ mod tests {
     #[test]
     fn accepts_and_keeps_the_rpcs_headers() {
         let headers = handshake_headers();
-        let Plan::Accept {
+        let Plan::Upgrade {
             subprotocol,
             codec,
-            headers,
+            rpc: Ok(headers),
         } = plan_for("/chat.v1.ChatService/Join", None, &headers)
         else {
             panic!("expected the handshake to be accepted");
@@ -256,7 +268,7 @@ mod tests {
     fn a_routing_prefix_is_allowed() {
         let headers = handshake_headers();
         let plan = plan_for("/rooms/lobby/chat.v1.ChatService/Join", None, &headers);
-        assert!(matches!(plan, Plan::Accept { .. }), "{plan:?}");
+        assert!(matches!(plan, Plan::Upgrade { rpc: Ok(_), .. }), "{plan:?}");
     }
 
     #[test]
@@ -300,7 +312,7 @@ mod tests {
         };
         let config = WebSocketConfig::new().with_allowed_origins(["https://app.test"]);
         let plan = plan(&config, PROCEDURE, &request);
-        assert!(matches!(plan, Plan::Accept { .. }), "{plan:?}");
+        assert!(matches!(plan, Plan::Upgrade { rpc: Ok(_), .. }), "{plan:?}");
     }
 
     #[test]
@@ -357,6 +369,24 @@ mod tests {
     fn empty_metadata_keeps_the_handshake_headers() {
         let headers = effective_headers(&WebSocketConfig::new(), &kept(), b"[]").unwrap();
         assert_eq!(headers.get("x-tenant").unwrap(), "from-handshake");
+    }
+
+    #[test]
+    fn a_handshake_header_with_non_ascii_text_is_kept() {
+        let mut headers = handshake_headers();
+        let cookie = "session=abc; name=José";
+        headers.insert(
+            "cookie",
+            HeaderValue::from_bytes(cookie.as_bytes()).unwrap(),
+        );
+        let Plan::Upgrade {
+            rpc: Ok(headers), ..
+        } = plan_for("/chat.v1.ChatService/Join", None, &headers)
+        else {
+            panic!("expected the handshake to be accepted");
+        };
+        let headers = effective_headers(&WebSocketConfig::new(), &headers, b"[]").unwrap();
+        assert_eq!(headers.get("cookie").unwrap().as_bytes(), cookie.as_bytes());
     }
 
     #[test]

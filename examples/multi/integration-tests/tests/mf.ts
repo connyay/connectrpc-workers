@@ -5,6 +5,8 @@
  *   - `echo-do-worker` hosts the `EchoDO` Durable Object class
  *   - `chat-do-worker` hosts the `ChatRoom` Durable Object class, which
  *     serves a bidi-streaming RPC over hibernating WebSockets
+ *   - `screened-chat-worker` is `chat-do-worker` again, with its optional
+ *     `SCREENER` service bound to a slow `screener`
  *
  * Tests dispatch fetches at the gateway; its handlers internally call the
  * upstream echo services using the Rust `FetcherTransport`. The WebSocket
@@ -43,7 +45,89 @@ function loadWorker(name: string) {
   };
 }
 
+/**
+ * `chat-do-worker` with one addition: `POST /reassign` on a room, through its
+ * binding, makes every stream it holds one that was opened for the procedure
+ * in the body. A deploy that changes the RPC an object serves leaves its
+ * hibernating sockets like this, and miniflare cannot deploy a worker anew
+ * without dropping them.
+ */
+function loadChatWorker() {
+  const { modules } = loadWorker("chat-do-worker");
+  const contents = `
+    import { ChatRoom as Room } from "./index.js";
+    export { default } from "./index.js";
+
+    export class ChatRoom extends Room {
+      constructor(ctx, env) {
+        super(ctx, env);
+        this.ctx = ctx;
+      }
+      async fetch(req) {
+        if (req.method !== "POST" || new URL(req.url).pathname !== "/reassign") {
+          return super.fetch(req);
+        }
+        const procedure = await req.text();
+        for (const ws of this.ctx.getWebSockets()) {
+          ws.serializeAttachment({ ...ws.deserializeAttachment(), procedure });
+        }
+        return new Response();
+      }
+    }
+  `;
+  return {
+    mainModule: "reassignable.js",
+    modules: {
+      ...modules,
+      "reassignable.js": { type: "esm" as const, contents },
+    },
+  };
+}
+
+/** Approves everything, but takes its time over text that says "slow". */
+const screener = `
+  export default {
+    async fetch(req) {
+      if ((await req.text()).includes("slow")) {
+        await scheduler.wait(100);
+      }
+      return new Response();
+    },
+  };
+`;
+
 const compatibilityDate = "2026-04-22";
+
+const chatManifest = loadChatWorker();
+
+/** A worker called `name` that hosts `ChatRoom`, with `env` bound as well. */
+function chatWorker(
+  name: string,
+  env: Record<string, { type: "worker"; worker: string }> = {},
+) {
+  return {
+    config: {
+      name,
+      compatibilityDate,
+      manifest: chatManifest,
+      // Matches the `new_sqlite_classes` migration in wrangler.toml.
+      exports: {
+        ChatRoom: { type: "durable-object" as const, storage: "sqlite" as const },
+      },
+      env: {
+        CHAT_ROOM: {
+          type: "durable-object" as const,
+          worker: name,
+          exportName: "ChatRoom",
+        },
+        ...env,
+      },
+    },
+    // connect-web opens a streaming RPC with the global `WebSocket`, which
+    // takes a URL and nothing else, so this worker needs a port of its own.
+    dev: { unsafeDirectSockets: [{}] },
+  };
+}
 
 export const mf = new Miniflare({
   workers: [
@@ -93,26 +177,19 @@ export const mf = new Miniflare({
       },
       dev: { unsafeDirectSockets: [{}] },
     },
+    chatWorker("chat-do-worker"),
+    chatWorker("screened-chat-worker", {
+      SCREENER: { type: "worker", worker: "screener" },
+    }),
     {
       config: {
-        name: "chat-do-worker",
+        name: "screener",
         compatibilityDate,
-        manifest: loadWorker("chat-do-worker"),
-        // Matches the `new_sqlite_classes` migration in wrangler.toml.
-        exports: {
-          ChatRoom: { type: "durable-object", storage: "sqlite" },
-        },
-        env: {
-          CHAT_ROOM: {
-            type: "durable-object",
-            worker: "chat-do-worker",
-            exportName: "ChatRoom",
-          },
+        manifest: {
+          mainModule: "index.js",
+          modules: { "index.js": { type: "esm", contents: screener } },
         },
       },
-      // connect-web opens a streaming RPC with the global `WebSocket`, which
-      // takes a URL and nothing else, so this worker needs a port of its own.
-      dev: { unsafeDirectSockets: [{}] },
     },
   ],
 });
@@ -126,4 +203,5 @@ const directUrl = async (worker: string) =>
   (await mf.unsafeGetDirectURL(worker)).toString().replace(/\/$/, "");
 
 export const chatUrl = await directUrl("chat-do-worker");
+export const screenedChatUrl = await directUrl("screened-chat-worker");
 export const echoDoUrl = await directUrl("echo-do-worker");

@@ -11,7 +11,7 @@ use connectrpc::{
     ConnectError, ConnectRpcBody, ConnectRpcService, RequestContext, Response, Router as RpcRouter,
     ServiceRequest, ServiceResult, ServiceStream, Spec, StreamMessage,
 };
-use connectrpc_workers::websocket::{Connection, HibernatingServer, HibernatingStream};
+use connectrpc_workers::websocket::{Connection, HibernatingServer, HibernatingStream, Turns};
 use futures::StreamExt;
 use tower::Service;
 use worker::{
@@ -65,11 +65,12 @@ fn collected(parts: &[String]) -> EchoResponse {
 #[durable_object]
 pub struct EchoDO {
     state: State,
+    turns: Turns,
 }
 
 impl EchoDO {
     fn server(&self) -> HibernatingServer<'_, Self> {
-        HibernatingServer::new(&self.state, self)
+        HibernatingServer::new(&self.state, &self.turns, self)
     }
 }
 
@@ -98,7 +99,10 @@ impl HibernatingStream for EchoDO {
 
 impl DurableObject for EchoDO {
     fn new(state: State, _env: Env) -> Self {
-        Self { state }
+        Self {
+            state,
+            turns: Turns::new(),
+        }
     }
 
     async fn fetch(&self, req: Request) -> worker::Result<worker::Response> {

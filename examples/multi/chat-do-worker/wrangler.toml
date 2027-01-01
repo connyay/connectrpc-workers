@@ -10,6 +10,12 @@ bindings = [
   { name = "CHAT_ROOM", class_name = "ChatRoom" }
 ]
 
+# Optional: a Worker that approves names and messages. The room POSTs it the
+# text, and lets through what it answers with a 2xx.
+# [[services]]
+# binding = "SCREENER"
+# service = "my-screener"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["ChatRoom"]

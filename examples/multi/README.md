@@ -66,6 +66,10 @@ for await (const event of client.join(outgoing, {
 }
 ```
 
+A handler may await other services. If a `SCREENER` service is bound, the room
+asks it to approve each name and message. A stream's events are handled one at
+a time, so its later messages wait their turn meanwhile.
+
 `tests/chat.test.ts` drives it that way, and evicts the object in the
 middle of a stream to show the stream carrying on.
 

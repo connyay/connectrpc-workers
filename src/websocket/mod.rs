@@ -27,12 +27,19 @@
 //!
 //! ```ignore
 //! use connectrpc::{ConnectError, Spec};
-//! use connectrpc_workers::websocket::{Connection, HibernatingServer, HibernatingStream};
+//! use connectrpc_workers::websocket::{Connection, HibernatingServer, HibernatingStream, Turns};
 //! use worker::*;
 //!
 //! #[durable_object]
 //! pub struct ChatRoom {
 //!     state: State,
+//!     turns: Turns,
+//! }
+//!
+//! impl ChatRoom {
+//!     fn server(&self) -> HibernatingServer<'_, Self> {
+//!         HibernatingServer::new(&self.state, &self.turns, self)
+//!     }
 //! }
 //!
 //! impl HibernatingStream for ChatRoom {
@@ -58,23 +65,23 @@
 //!
 //! impl DurableObject for ChatRoom {
 //!     fn new(state: State, _env: Env) -> Self {
-//!         Self { state }
+//!         Self { state, turns: Turns::new() }
 //!     }
 //!
 //!     async fn fetch(&self, req: Request) -> Result<Response> {
-//!         HibernatingServer::new(&self.state, self).accept(&req)
+//!         self.server().accept(&req)
 //!     }
 //!
 //!     async fn websocket_message(&self, ws: WebSocket, message: WebSocketIncomingMessage) -> Result<()> {
-//!         HibernatingServer::new(&self.state, self).message(ws, message).await
+//!         self.server().message(ws, message).await
 //!     }
 //!
 //!     async fn websocket_close(&self, ws: WebSocket, code: usize, reason: String, was_clean: bool) -> Result<()> {
-//!         HibernatingServer::new(&self.state, self).close(ws, code, reason, was_clean).await
+//!         self.server().close(ws, code, reason, was_clean).await
 //!     }
 //!
 //!     async fn websocket_error(&self, ws: WebSocket, error: Error) -> Result<()> {
-//!         HibernatingServer::new(&self.state, self).error(ws, error).await
+//!         self.server().error(ws, error).await
 //!     }
 //! }
 //! ```
@@ -85,6 +92,18 @@
 //! WebSocket from the `101` response. The procedure is read from the last two
 //! segments of the path, so a routing prefix (`/rooms/lobby/…`) can pick the
 //! object.
+//!
+//! # One event at a time
+//!
+//! The events of one stream are handled in the order they arrive, each after
+//! the last one's method has returned: no message is handled before
+//! [`on_open`](HibernatingStream::on_open) has accepted the stream, and
+//! [`on_client_end`](HibernatingStream::on_client_end) follows the last
+//! message's reply. A method that awaits therefore holds up its own stream.
+//! Other streams, and the object's other events, carry on meanwhile.
+//!
+//! The object's [`Turns`] keep that order, so every event needs the same one:
+//! keep it in a field, as above, and do not build one per event.
 //!
 //! # What keeps an object awake
 //!
@@ -97,8 +116,9 @@
 //! vanish without the runtime noticing. This module therefore sends Close
 //! only to a client it has just heard from: in that stream's own events, or
 //! in reply to the client's Close. Ending a stream from anywhere else
-//! ([`Connection::peers`], [`HibernatingServer::connections`]) sends its
-//! end-of-stream message and leaves the Close to the client.
+//! ([`Connection::peers`], [`HibernatingServer::connections`]), or refusing
+//! one at its handshake, sends its end-of-stream message and leaves the Close
+//! to the client.
 //!
 //! To retire a whole object, call [`HibernatingServer::finish_all`] for a
 //! successful end or [`HibernatingServer::fail_all`] for an error. Both
@@ -135,6 +155,7 @@
 
 mod handshake;
 mod server;
+mod turn;
 mod wire;
 
 use connectrpc::codec::{JsonDeserialize, JsonSerialize};
@@ -142,6 +163,7 @@ use connectrpc::{ConnectError, Spec};
 use http::{HeaderMap, HeaderName};
 
 pub use server::{Connection, HibernatingServer};
+pub use turn::Turns;
 
 /// A streaming RPC served over a hibernating WebSocket, as the events of its
 /// stream.
@@ -180,6 +202,10 @@ pub trait HibernatingStream: Sized {
     /// the client's metadata replacing any of the same name. They are not
     /// kept after this call, so store what later events need in the
     /// connection's state.
+    ///
+    /// The object's other streams do not see this one among their
+    /// [peers](Connection::peers) until this returns `Ok`, so it is the place
+    /// to turn a client away.
     async fn on_open(
         &self,
         conn: &Connection<'_, Self>,
@@ -210,6 +236,10 @@ pub trait HibernatingStream: Sized {
     /// returned an error. The connection can no longer send, but its
     /// [state](Connection::state) and [peers](Connection::peers) are still
     /// there.
+    ///
+    /// A client can leave while another method of its stream awaits. This is
+    /// then called after that method returns, which can tell from
+    /// [`Connection::is_open`] that it should stop.
     ///
     /// It is called once for such a stream, also when it was
     /// [`on_open`](Self::on_open) that failed, so it is the place to clean up
