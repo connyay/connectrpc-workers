@@ -1,6 +1,6 @@
 # connectrpc-workers Change Log
 
-## Unreleased
+## Version 0.10.0 - 2027-01-01
 
 - Add `connectrpc_workers::websocket` behind the new `websocket` feature
   (off by default, experimental). It serves Connect client- and

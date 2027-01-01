@@ -1,13 +1,12 @@
 [package]
 name = "connectrpc-workers"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2024"
 rust-version = "1.91"
 authors = ["Connor Hindley <conn.hindley@gmail.com>"]
 description = "ConnectRPC ClientTransport implementations backed by the Cloudflare Workers fetch APIs (service bindings + global fetch)."
 documentation = "https://docs.rs/connectrpc-workers"
 repository = "https://github.com/connyay/connectrpc-workers"
-homepage = "https://github.com/connyay/connectrpc-workers"
 readme = "README.md"
 keywords = ["connectrpc", "cloudflare", "workers", "wasm", "rpc"]
 categories = [
@@ -77,7 +76,6 @@ buffa = { version = "0.9.2", features = ["json"] }
 
 http = "1"
 http-body = "1"
-http-body-util = "0.1"
 bytes = { version = "1.5", features = ["serde"] }
 
 serde = { version = "1", features = ["derive"] }
