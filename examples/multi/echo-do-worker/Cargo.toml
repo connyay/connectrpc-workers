@@ -15,6 +15,7 @@ worker = { workspace = true }
 worker-macros = { workspace = true }
 wasm-bindgen = { workspace = true }
 connectrpc = { workspace = true }
+connectrpc-workers = { workspace = true, features = ["websocket"] }
 buffa = { workspace = true }
 http = { workspace = true }
 tower = { workspace = true }

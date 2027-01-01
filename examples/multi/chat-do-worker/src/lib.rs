@@ -14,19 +14,19 @@
 
 use std::cell::Cell;
 
-use connectrpc::ConnectError;
+use connectrpc::{ConnectError, Spec};
 use connectrpc_workers::websocket::{
     Connection, HibernatingServer, HibernatingStream, WebSocketConfig,
 };
 use http::HeaderMap;
 use serde::{Deserialize, Serialize};
 use worker::{
-    Context, DurableObject, Env, Request, Response, State, WebSocket, WebSocketIncomingMessage,
-    durable_object, event,
+    Context, DurableObject, Env, Method, Request, Response, State, WebSocket,
+    WebSocketIncomingMessage, durable_object, event,
 };
 
 use multi_proto::chat::v1::join_response::Kind;
-use multi_proto::chat::v1::{JoinRequest, JoinResponse};
+use multi_proto::chat::v1::{CHAT_SERVICE_JOIN_SPEC, JoinRequest, JoinResponse};
 
 /// The request header a member names itself with. A browser cannot set
 /// headers on a WebSocket handshake, so the client sends it as metadata, and
@@ -69,7 +69,7 @@ impl ChatRoom {
 }
 
 impl HibernatingStream for ChatRoom {
-    const PROCEDURE: &'static str = "multi.chat.v1.ChatService/Join";
+    const SPEC: Spec = CHAT_SERVICE_JOIN_SPEC;
     type Request = JoinRequest;
     type Response = JoinResponse;
     type State = Member;
@@ -79,22 +79,24 @@ impl HibernatingStream for ChatRoom {
         conn: &Connection<'_, Self>,
         headers: &HeaderMap,
     ) -> Result<(), ConnectError> {
-        let name = headers
-            .get(NAME_HEADER)
-            .and_then(|name| name.to_str().ok())
+        let name = conn
+            .state()?
+            // Named in the URL; see `fetch`.
+            .map(|member| member.name)
+            .or_else(|| Some(headers.get(NAME_HEADER)?.to_str().ok()?.to_owned()))
             .filter(|name| !name.is_empty())
             .ok_or_else(|| {
                 ConnectError::invalid_argument(format!("set the {NAME_HEADER} header to join"))
             })?;
         conn.set_state(&Member {
-            name: name.to_owned(),
+            name: name.clone(),
             sent: 0,
         })?;
         Self::broadcast(
             conn,
             &JoinResponse {
                 kind: Kind::KIND_JOINED.into(),
-                from: name.to_owned(),
+                from: name,
                 ..Default::default()
             },
         );
@@ -106,6 +108,10 @@ impl HibernatingStream for ChatRoom {
         conn: &Connection<'_, Self>,
         request: JoinRequest,
     ) -> Result<(), ConnectError> {
+        if request.text.is_empty() {
+            // This ends the member's stream, and `on_cancel` tells the room.
+            return Err(ConnectError::invalid_argument("a message needs some text"));
+        }
         let mut member = conn
             .state()?
             .ok_or_else(|| ConnectError::internal("the connection has no member"))?;
@@ -159,7 +165,36 @@ impl DurableObject for ChatRoom {
     }
 
     async fn fetch(&self, req: Request) -> worker::Result<Response> {
-        self.server().accept(&req)
+        // Internal, for the DO binding: the Worker below forwards only paths
+        // under `/rooms/`, so no client can end a room's streams.
+        if req.method() == Method::Post && req.path() == "/expire" {
+            self.state.storage().set_alarm(100).await?;
+            return Response::empty();
+        }
+        // `/rooms/<room>/…/Join?name=ada` names a member whose client sends no
+        // metadata. `on_open` does not see the URL, so the name is kept here.
+        let url = req.url()?;
+        // An empty query value supplies no member. If opening then fails,
+        // on_cancel must not announce a departure for someone who never joined.
+        match url
+            .query_pairs()
+            .find(|(key, _)| key == "name")
+            .filter(|(_, name)| !name.is_empty())
+        {
+            Some((_, name)) => self.server().accept_with_state(
+                &req,
+                &Member {
+                    name: name.into_owned(),
+                    sent: 0,
+                },
+            ),
+            None => self.server().accept(&req),
+        }
+    }
+
+    async fn alarm(&self) -> worker::Result<Response> {
+        self.server().finish_all()?;
+        Response::empty()
     }
 
     async fn websocket_message(

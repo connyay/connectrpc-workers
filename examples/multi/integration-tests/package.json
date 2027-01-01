@@ -12,6 +12,7 @@
     "build:workers": "npm run build:echo && npm run build:echo-do && npm run build:gateway && npm run build:chat-do",
     "pretest": "npm run generate && npm run build:workers",
     "test": "vitest run",
+    "posttest": "tsc --noEmit",
     "test:watch": "vitest",
     "test:no-build": "vitest run"
   },

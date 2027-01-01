@@ -7,8 +7,8 @@
  *     serves a bidi-streaming RPC over hibernating WebSockets
  *
  * Tests dispatch fetches at the gateway; its handlers internally call the
- * upstream echo services using the Rust `FetcherTransport`. The chat tests
- * connect to `chat-do-worker` directly.
+ * upstream echo services using the Rust `FetcherTransport`. The WebSocket
+ * tests connect directly to the workers hosting the Durable Objects.
  */
 
 import { Miniflare } from "miniflare";
@@ -91,6 +91,7 @@ export const mf = new Miniflare({
           },
         },
       },
+      dev: { unsafeDirectSockets: [{}] },
     },
     {
       config: {
@@ -120,7 +121,9 @@ export const mf = new Miniflare({
 // localhost port. `dispatchFetch` always targets that first worker.
 export const mfUrl = (await mf.ready).toString().replace(/\/$/, "");
 
-/** Where `chat-do-worker` listens, without going through the gateway. */
-export const chatUrl = (await mf.unsafeGetDirectURL("chat-do-worker"))
-  .toString()
-  .replace(/\/$/, "");
+/** Where a worker listens, without going through the gateway. */
+const directUrl = async (worker: string) =>
+  (await mf.unsafeGetDirectURL(worker)).toString().replace(/\/$/, "");
+
+export const chatUrl = await directUrl("chat-do-worker");
+export const echoDoUrl = await directUrl("echo-do-worker");

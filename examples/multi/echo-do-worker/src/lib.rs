@@ -1,25 +1,27 @@
 //! Durable Object that serves `EchoService` over ConnectRPC.
 //!
-//! The DO's `fetch` handler converts the incoming `worker::Request` to an
-//! `http::Request`, routes it through the ConnectRPC service, and converts
-//! the response back.
-//!
-//! The outer `#[event(fetch)]` handler proxies every request into a
-//! singleton DO instance, demonstrating `FetcherTransport::from_stub`.
+//! HTTP requests go through the generated service. Browsers can also call
+//! the client-streaming `Collect` method over a hibernating WebSocket.
 
 #![allow(refining_impl_trait)]
 
 use std::sync::Arc;
 
 use connectrpc::{
-    ConnectRpcBody, ConnectRpcService, RequestContext, Response, Router as RpcRouter,
-    ServiceRequest, ServiceResult, ServiceStream, StreamMessage,
+    ConnectError, ConnectRpcBody, ConnectRpcService, RequestContext, Response, Router as RpcRouter,
+    ServiceRequest, ServiceResult, ServiceStream, Spec, StreamMessage,
 };
+use connectrpc_workers::websocket::{Connection, HibernatingServer, HibernatingStream};
 use futures::StreamExt;
 use tower::Service;
-use worker::{Context, DurableObject, Env, Fetcher, HttpRequest, State, durable_object, event};
+use worker::{
+    Context, DurableObject, Env, HttpRequest, Request, State, WebSocket, WebSocketIncomingMessage,
+    durable_object, event,
+};
 
-use multi_proto::echo::v1::{EchoRequest, EchoResponse, EchoService, EchoServiceExt};
+use multi_proto::echo::v1::{
+    ECHO_SERVICE_COLLECT_SPEC, EchoRequest, EchoResponse, EchoService, EchoServiceExt,
+};
 
 const SERVED_BY: &str = "echo-do";
 
@@ -48,50 +50,106 @@ impl EchoService for EchoImpl {
             let req = req?;
             parts.push(req.message().to_string());
         }
-        Response::ok(EchoResponse {
-            echoed: parts.join(", "),
-            served_by: SERVED_BY.into(),
-            ..Default::default()
-        })
+        Response::ok(collected(&parts))
+    }
+}
+
+fn collected(parts: &[String]) -> EchoResponse {
+    EchoResponse {
+        echoed: parts.join(", "),
+        served_by: SERVED_BY.into(),
+        ..Default::default()
     }
 }
 
 #[durable_object]
 pub struct EchoDO {
-    #[allow(dead_code)]
     state: State,
-    #[allow(dead_code)]
-    env: Env,
+}
+
+impl EchoDO {
+    fn server(&self) -> HibernatingServer<'_, Self> {
+        HibernatingServer::new(&self.state, self)
+    }
+}
+
+impl HibernatingStream for EchoDO {
+    const SPEC: Spec = ECHO_SERVICE_COLLECT_SPEC;
+    type Request = EchoRequest;
+    type Response = EchoResponse;
+    // Small batches only. Larger ones belong in storage under conn.id().
+    type State = Vec<String>;
+
+    async fn on_message(
+        &self,
+        conn: &Connection<'_, Self>,
+        request: EchoRequest,
+    ) -> Result<(), ConnectError> {
+        let mut parts = conn.state()?.unwrap_or_default();
+        parts.push(request.message);
+        conn.set_state(&parts)
+    }
+
+    async fn on_client_end(&self, conn: &Connection<'_, Self>) -> Result<(), ConnectError> {
+        // The one response of a client-streaming RPC also ends it.
+        conn.send(&collected(&conn.state()?.unwrap_or_default()))
+    }
 }
 
 impl DurableObject for EchoDO {
-    fn new(state: State, env: Env) -> Self {
-        Self { state, env }
+    fn new(state: State, _env: Env) -> Self {
+        Self { state }
     }
 
-    async fn fetch(&self, req: worker::Request) -> worker::Result<worker::Response> {
+    async fn fetch(&self, req: Request) -> worker::Result<worker::Response> {
+        if req.headers().has("Upgrade")? {
+            return self.server().accept(&req);
+        }
+        if req.method() == worker::Method::Post && req.path() == "/shutdown" {
+            // An unfinished collection has no response yet, so it can only
+            // end with an error.
+            self.server()
+                .fail_all(&ConnectError::unavailable("collector shutting down"))?;
+            return worker::Response::empty();
+        }
         let http_req: HttpRequest = req.try_into()?;
         let router = Arc::new(EchoImpl).register(RpcRouter::new());
         let mut svc = ConnectRpcService::new(router);
         let http_resp: http::Response<ConnectRpcBody> = svc.call(http_req).await.unwrap();
         http_resp.try_into()
     }
+
+    async fn websocket_message(
+        &self,
+        ws: WebSocket,
+        message: WebSocketIncomingMessage,
+    ) -> worker::Result<()> {
+        self.server().message(ws, message).await
+    }
+
+    async fn websocket_close(
+        &self,
+        ws: WebSocket,
+        code: usize,
+        reason: String,
+        was_clean: bool,
+    ) -> worker::Result<()> {
+        self.server().close(ws, code, reason, was_clean).await
+    }
+
+    async fn websocket_error(&self, ws: WebSocket, error: worker::Error) -> worker::Result<()> {
+        self.server().error(ws, error).await
+    }
 }
 
-/// The outer fetch handler proxies every request into the `EchoDO` Durable
-/// Object. This demonstrates the stub-to-Fetcher cast that makes
-/// `FetcherTransport` work with Durable Objects.
+/// Only the RPCs are public. The internal shutdown route is for the DO
+/// binding. Keep the WebSocket on the upgrade response by using worker types.
 #[event(fetch, respond_with_errors)]
-async fn fetch(
-    req: HttpRequest,
-    env: Env,
-    _ctx: Context,
-) -> worker::Result<http::Response<worker::Body>> {
+async fn fetch(req: Request, env: Env, _ctx: Context) -> worker::Result<worker::Response> {
+    if !req.path().starts_with("/multi.echo.v1.EchoService/") {
+        return worker::Response::error("unknown service", 404);
+    }
     let namespace = env.durable_object("ECHO_DO")?;
     let stub = namespace.get_by_name("singleton")?;
-    // DurableObjectStub extends Fetcher in the Workers runtime, so we can
-    // cast it and use the same FetcherTransport the library provides for
-    // service bindings. The cast is what `from_stub` does internally.
-    let fetcher: Fetcher = stub.into_rpc();
-    fetcher.fetch_request(req).await
+    stub.fetch_with_request(req).await
 }

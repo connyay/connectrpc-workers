@@ -94,7 +94,7 @@ So a hibernating stream is written as events instead:
 use connectrpc_workers::websocket::{Connection, HibernatingServer, HibernatingStream};
 
 impl HibernatingStream for ChatRoom {
-    const PROCEDURE: &'static str = "chat.v1.ChatService/Join";
+    const SPEC: Spec = CHAT_SERVICE_JOIN_SPEC; // generated
     type Request = JoinRequest;
     type Response = JoinResponse;
     type State = Member; // kept with the connection, across hibernation
@@ -119,6 +119,21 @@ The Durable Object hands its `fetch` and `websocket_*` events to a
 [`examples/multi/chat-do-worker`](examples/multi/chat-do-worker/) is a
 chat room built this way.
 
+From an alarm or a unary RPC, `server.finish_all()?` ends every bidi call
+successfully, including those still waiting for client metadata. A
+client-streaming call ends when its one response is sent, so one that is
+still open cannot succeed. End those with an error, as in
+[`examples/multi/echo-do-worker`](examples/multi/echo-do-worker/):
+
+```rust
+server.fail_all(&ConnectError::unavailable("service shutting down"))?;
+```
+
+Both operations try every socket and return the first error recording
+the end of a stream. Delivery is best effort. The client closes the
+WebSocket after reading the final status. A peer that ignores it still
+counts toward the socket limit but can hibernate with the object.
+
 [module docs]: https://docs.rs/connectrpc-workers/latest/connectrpc_workers/websocket/
 
 What it does not do yet:
@@ -133,11 +148,10 @@ What it does not do yet:
 
 ## End-to-end example
 
-[`examples/multi/`](examples/multi/) ships two Rust workers (a gateway
-and an echo backend) wired together over a service binding using
-`FetcherTransport`. It includes a vitest + miniflare integration suite
-that boots both compiled wasm bundles and asserts the inter-service
-hop actually happened. The example crates depend on this lib by path,
+[`examples/multi/`](examples/multi/) runs four Rust Workers in Miniflare.
+Its integration tests cover service bindings and Durable Object stubs
+using `FetcherTransport`, plus both WebSocket streaming modes with
+Connect-Web. The example crates depend on this lib by path,
 so editing `src/lib.rs` is exercised end-to-end by `npm test` in
 `examples/multi/integration-tests/`.
 

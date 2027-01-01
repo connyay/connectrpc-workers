@@ -21,10 +21,12 @@
 //! arrive as separate calls, possibly on a freshly built object. What a
 //! stream must remember goes in its connection's
 //! [state](Connection::set_state), which is stored with the socket and
-//! survives hibernation.
+//! survives hibernation. What the object's `fetch` already knows about the
+//! caller can go there as it accepts the stream, with
+//! [`HibernatingServer::accept_with_state`].
 //!
 //! ```ignore
-//! use connectrpc::ConnectError;
+//! use connectrpc::{ConnectError, Spec};
 //! use connectrpc_workers::websocket::{Connection, HibernatingServer, HibernatingStream};
 //! use worker::*;
 //!
@@ -34,7 +36,7 @@
 //! }
 //!
 //! impl HibernatingStream for ChatRoom {
-//!     const PROCEDURE: &'static str = "chat.v1.ChatService/Join";
+//!     const SPEC: Spec = CHAT_SERVICE_JOIN_SPEC; // generated
 //!     type Request = JoinRequest;
 //!     type Response = JoinResponse;
 //!     type State = ();
@@ -91,6 +93,20 @@
 //! billed, and so does a WebSocket the object opened itself. Use the
 //! object's storage and alarms for anything that must happen later.
 //!
+//! So does a WebSocket Close that the peer never answers, and a peer can
+//! vanish without the runtime noticing. This module therefore sends Close
+//! only to a client it has just heard from: in that stream's own events, or
+//! in reply to the client's Close. Ending a stream from anywhere else
+//! ([`Connection::peers`], [`HibernatingServer::connections`]) sends its
+//! end-of-stream message and leaves the Close to the client.
+//!
+//! To retire a whole object, call [`HibernatingServer::finish_all`] for a
+//! successful end or [`HibernatingServer::fail_all`] for an error. Both
+//! include streams still waiting for client metadata. Check the result
+//! before deleting storage that a live stream could still use. A peer that
+//! ignores the final status still counts toward the object's socket limit
+//! until it disconnects.
+//!
 //! # Limits
 //!
 //! - **No deadlines.** A handshake with `connect-timeout-ms` is refused with
@@ -121,8 +137,8 @@ mod handshake;
 mod server;
 mod wire;
 
-use connectrpc::ConnectError;
 use connectrpc::codec::{JsonDeserialize, JsonSerialize};
+use connectrpc::{ConnectError, Spec};
 use http::{HeaderMap, HeaderName};
 
 pub use server::{Connection, HibernatingServer};
@@ -135,14 +151,18 @@ pub use server::{Connection, HibernatingServer};
 /// method needs later may live in the object's memory: keep it in the
 /// connection's [state](Connection::set_state) or in the object's storage.
 ///
-/// Returning an error from any method ends the stream with that error.
+/// Returning an error from any method ends the stream with that error, and
+/// then calls [`on_cancel`](Self::on_cancel).
 ///
-/// Both client-streaming and bidi-streaming RPCs fit. For a client-streaming
-/// RPC, send the one response from [`on_client_end`](Self::on_client_end).
+/// Both client-streaming and bidi-streaming RPCs fit. A client-streaming RPC
+/// has one response, usually sent from [`on_client_end`](Self::on_client_end),
+/// and [sending](Connection::send) it ends the stream.
 #[allow(async_fn_in_trait)] // Workers are single-threaded: no `Send` bound to promise.
 pub trait HibernatingStream: Sized {
-    /// The procedure this stream serves, as `package.Service/Method`.
-    const PROCEDURE: &'static str;
+    /// The RPC this stream serves: the constant generated for its method,
+    /// such as `CHAT_SERVICE_JOIN_SPEC`. A [`HibernatingServer`] for one that
+    /// is neither client- nor bidi-streaming does not compile.
+    const SPEC: Spec;
 
     /// The message the client streams.
     type Request: buffa::Message + JsonDeserialize;
@@ -179,15 +199,24 @@ pub trait HibernatingStream: Sized {
     /// The client sent its last message. The stream stays open for responses
     /// until the handler ends it.
     ///
-    /// The default ends the stream successfully.
+    /// The default calls [`Connection::finish`]. A client-streaming RPC must
+    /// send its response instead.
     async fn on_client_end(&self, conn: &Connection<'_, Self>) -> Result<(), ConnectError> {
         conn.finish()
     }
 
     /// An open stream ended without the handler ending it: the client
-    /// canceled or disconnected, or broke the protocol. The connection can
-    /// no longer send, but its [state](Connection::state) and
-    /// [peers](Connection::peers) are still there.
+    /// canceled or disconnected, or broke the protocol, or another method
+    /// returned an error. The connection can no longer send, but its
+    /// [state](Connection::state) and [peers](Connection::peers) are still
+    /// there.
+    ///
+    /// It is called once for such a stream, also when it was
+    /// [`on_open`](Self::on_open) that failed, so it is the place to clean up
+    /// what the stream kept elsewhere. A stream that
+    /// [`Connection::finish`], [`Connection::fail`],
+    /// [`HibernatingServer::finish_all`], [`HibernatingServer::fail_all`] or
+    /// the response of a client-streaming RPC ended does not get this call.
     async fn on_cancel(&self, conn: &Connection<'_, Self>) {
         let _ = conn;
     }
