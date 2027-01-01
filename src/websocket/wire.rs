@@ -7,6 +7,7 @@
 
 use std::collections::HashSet;
 
+use buffa::{Message, SizeCache, checked_encode_size};
 use connectrpc::codec::CodecFormat;
 use connectrpc::{ConnectError, ErrorCode};
 use http::{HeaderMap, HeaderName, HeaderValue};
@@ -41,8 +42,8 @@ pub(crate) mod close {
     pub(crate) const INTERNAL: u16 = 1011;
 }
 
-/// A client's framing mistake: the error its `S` reports and the close code
-/// that follows.
+/// Why a stream fails: the error its `S` reports and the close code that
+/// follows.
 #[derive(Debug)]
 pub(crate) struct WireError {
     pub(crate) error: ConnectError,
@@ -50,6 +51,15 @@ pub(crate) struct WireError {
 }
 
 impl WireError {
+    /// An error the handler returned. The protocol was kept, so it closes
+    /// normally.
+    pub(crate) fn handler(error: ConnectError) -> Self {
+        Self {
+            error,
+            close_code: close::NORMAL,
+        }
+    }
+
     /// A protocol error, reported as `internal` (Protocol Errors).
     pub(crate) fn protocol(message: impl Into<String>) -> Self {
         Self {
@@ -136,29 +146,25 @@ pub(crate) fn classify(frame: Frame<'_>, codec: Codec) -> Result<ClientMessage<'
     }
 }
 
-/// A message ready to send.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Outgoing {
-    Text(String),
-    Binary(Vec<u8>),
+/// The `B` message for a response in Protobuf, to send in a binary frame. The
+/// response is encoded straight behind its marker, so that a large one is not
+/// copied to make room for it.
+pub(crate) fn proto_body(response: &impl Message) -> Result<Vec<u8>, ConnectError> {
+    let mut sizes = SizeCache::new();
+    let size = checked_encode_size(response.compute_size(&mut sizes)).map_err(|e| {
+        ConnectError::resource_exhausted(format!("the message is too large to send: {e}"))
+    })?;
+    let mut data = Vec::with_capacity(size as usize + 1);
+    data.push(b'B');
+    response.write_to(&mut sizes, &mut data);
+    Ok(data)
 }
 
-/// The `B` message for an encoded response: a binary frame for Protobuf, a
-/// text frame for JSON.
-pub(crate) fn body(payload: &[u8], codec: Codec) -> Result<Outgoing, ConnectError> {
-    match codec {
-        Codec::Proto => {
-            let mut data = Vec::with_capacity(payload.len() + 1);
-            data.push(b'B');
-            data.extend_from_slice(payload);
-            Ok(Outgoing::Binary(data))
-        }
-        Codec::Json => {
-            let json = std::str::from_utf8(payload)
-                .map_err(|_| ConnectError::internal("a JSON message is not valid UTF-8"))?;
-            Ok(Outgoing::Text(format!("B{json}")))
-        }
-    }
+/// The `B` message for a response encoded as JSON, to send in a text frame.
+pub(crate) fn json_body(response: &[u8]) -> Result<String, ConnectError> {
+    let json = std::str::from_utf8(response)
+        .map_err(|_| ConnectError::internal("a JSON message is not valid UTF-8"))?;
+    Ok(format!("B{json}"))
 }
 
 /// The `S` message that ends a stream: `S{}` on success, or the error with
@@ -475,17 +481,53 @@ mod tests {
         }
     }
 
+    /// A message whose encoding is the bytes it holds.
+    #[derive(Clone, Debug, Default, PartialEq)]
+    struct Encoded(Vec<u8>);
+
+    impl buffa::DefaultInstance for Encoded {
+        fn default_instance() -> &'static Self {
+            static EMPTY: Encoded = Encoded(Vec::new());
+            &EMPTY
+        }
+    }
+
+    impl Message for Encoded {
+        fn compute_size(&self, _sizes: &mut SizeCache) -> u32 {
+            self.0.len() as u32
+        }
+
+        fn write_to(&self, _sizes: &mut SizeCache, buf: &mut impl buffa::EncodeSink) {
+            buf.put_slice(&self.0);
+        }
+
+        fn merge_field(
+            &mut self,
+            tag: buffa::encoding::Tag,
+            buf: &mut impl bytes::Buf,
+            _ctx: buffa::DecodeContext<'_>,
+        ) -> Result<(), buffa::DecodeError> {
+            buffa::encoding::skip_field(tag, buf)
+        }
+
+        fn clear(&mut self) {
+            self.0.clear();
+        }
+    }
+
     #[test]
-    fn body_frames_follow_the_codec() {
+    fn a_body_is_its_marker_and_the_encoded_response() {
         assert_eq!(
-            body(b"\x0a\x02hi", Codec::Proto).unwrap(),
-            Outgoing::Binary(b"B\x0a\x02hi".to_vec())
+            proto_body(&Encoded(b"\x0a\x02hi".to_vec())).unwrap(),
+            b"B\x0a\x02hi"
         );
+        // An empty Protobuf message is an empty payload.
+        assert_eq!(proto_body(&Encoded::default()).unwrap(), b"B");
         assert_eq!(
-            body(b"{\"text\":\"hi\"}", Codec::Json).unwrap(),
-            Outgoing::Text("B{\"text\":\"hi\"}".to_owned())
+            json_body(b"{\"text\":\"hi\"}").unwrap(),
+            "B{\"text\":\"hi\"}"
         );
-        assert!(body(b"\xff", Codec::Json).is_err());
+        assert!(json_body(b"\xff").is_err());
     }
 
     #[test]

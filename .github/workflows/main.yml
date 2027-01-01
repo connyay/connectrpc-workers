@@ -45,6 +45,28 @@ jobs:
       # The `websocket` feature's wire format and handshake rules.
       - run: cargo test --locked --all-features
 
+  integration:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: examples/multi/integration-tests
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: examples/multi/integration-tests/package-lock.json
+      - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - run: npm ci
+      # pretest generates the clients and builds all four WASM workers;
+      # posttest type-checks the tests.
+      - run: npm test
+
   # The whole point of the crate is to compile under wasm32-unknown-unknown
   # — the target Cloudflare Workers actually run. Breaks in the host build
   # are caught by `test`; this catches `Send`/`Sync` regressions, missing
@@ -88,7 +110,7 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [fmt, clippy, test, wasm, msrv, audit]
+    needs: [fmt, clippy, test, integration, wasm, msrv, audit]
     permissions:
       contents: write
     steps:

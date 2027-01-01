@@ -1,17 +1,18 @@
 # multi: end-to-end ConnectRPC over Workers
 
-Two Cloudflare Workers in Rust talking to each other over ConnectRPC,
-wired up with the [`connectrpc-workers`](../../) crate at the root of
-this repo.
+Four Rust Workers demonstrate ConnectRPC over service bindings,
+Durable Object stubs and hibernating WebSockets using the
+[`connectrpc-workers`](../../) crate at the root of this repo.
 
 ## Layout
 
 ```
 examples/multi/
 ├── proto-crate/         shared generated bindings (build.rs → connectrpc-build)
-│   └── proto/multi/{echo,gateway}/v1/*.proto
+│   └── proto/multi/{chat,echo,gateway}/v1/*.proto
 ├── echo-worker/         backend worker, serves EchoService
-├── echo-do-worker/      Durable Object that serves EchoService
+├── echo-do-worker/      Durable Object serving EchoService over HTTP
+│                        and Collect over a hibernating WebSocket
 ├── gateway-worker/      front worker, serves GatewayService;
 │                        handler calls echo-worker via FetcherTransport
 ├── chat-do-worker/      a chat room per Durable Object; serves ChatService.Join
@@ -68,6 +69,14 @@ for await (const event of client.join(outgoing, {
 `tests/chat.test.ts` drives it that way, and evicts the object in the
 middle of a stream to show the stream carrying on.
 
+## Client streaming from a browser
+
+`echo-do-worker` handles `EchoService.Collect` over WebSocket. It collects
+a small batch in the connection state and sends one response when the
+client finishes sending, which ends the stream. The object's internal shutdown
+route uses `fail_all` to interrupt pending batches with `unavailable`.
+This includes calls that have yet to send their metadata.
+
 ## Running the integration tests
 
 ```bash
@@ -80,12 +89,11 @@ npm test
 
 1. `buf generate`s the TS bindings into `gen/`
 2. builds every worker via `worker-build --release` into `<worker>/build/`
-3. then runs `vitest`
+3. then runs `vitest`, and type-checks the tests
 
-`tests/mf.ts` boots Miniflare with both compiled workers and a
-`serviceBindings: { ECHO: "echo-worker" }` entry on the gateway. The
-tests fire fetches at the gateway and assert on `upstream` to prove the
-inter-service hop actually happened.
+`tests/mf.ts` boots Miniflare with all four compiled workers. The gateway
+tests check `upstream` to confirm the request reached the expected worker.
+The WebSocket tests connect directly to the two workers hosting Durable Objects.
 
 ## Caveats
 
@@ -93,5 +101,5 @@ inter-service hop actually happened.
   don't expose raw HTTP/2, so gRPC's trailer requirement won't survive.
   Connect over HTTP/1.1 and GrpcWeb (trailers in body) both work.
 - Each call counts as one subrequest (50 free / 1000 paid).
-- Server-streaming and client-streaming should work. Bidi over a single
-  fetch isn't exercised here, so verify it yourself before relying on it.
+- Bidi over a single fetch isn't exercised here. The browser streaming
+  examples use WebSockets.

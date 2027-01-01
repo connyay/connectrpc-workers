@@ -8,9 +8,26 @@
   WebSocket Hibernation API, so that an object with idle streams can leave
   memory while its connections stay open. A stream is written as events
   (`HibernatingStream`: `on_open`, `on_message`, `on_client_end`,
-  `on_cancel`) and served by a `HibernatingServer` from the object's `fetch`
-  and `websocket_*` handlers. Stock Connect clients work unchanged;
-  `@connectrpc/connect-web` needs 2.4 or later.
+  `on_cancel`) for the RPC its generated `Spec` constant names, and served by
+  a `HibernatingServer` from the object's `fetch` and `websocket_*` handlers.
+  Stock Connect clients work unchanged; `@connectrpc/connect-web` needs 2.4
+  or later.
+- A stream ended outside its own events (through `Connection::peers` or
+  `HibernatingServer::connections`) gets its end-of-stream message but no
+  WebSocket Close: a Close that a vanished peer never answers keeps the
+  object awake. The client closes the socket.
+- Sending the one response of a client-streaming RPC also ends its stream.
+  A client stream that is finished without a response fails with `internal`.
+- `HibernatingServer::finish_all` ends every stream of the procedure, and
+  `fail_all` does so with an error. Both cover calls still waiting for client
+  metadata and return a `worker::Result<()>` so callers can check that every
+  stream ended before deleting storage.
+- `HibernatingServer::accept_with_state` stores a connection's state at the
+  handshake: what `on_open` cannot see, such as the request's URL, or what
+  the object's `fetch` has already worked out, such as who is calling.
+- `on_cancel` is called once for every open stream that the handler did not
+  end itself, also when one of its methods returned an error, so it is the
+  place to clean up what a stream kept outside its connection.
 - Not supported there yet: deadlines (a call with a timeout is refused with
   `unimplemented`), keep-alive Pings, response headers and trailers, and more
   than one streaming procedure per object.

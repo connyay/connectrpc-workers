@@ -217,6 +217,7 @@ version = "0.1.0"
 dependencies = [
  "buffa",
  "connectrpc",
+ "connectrpc-workers",
  "futures",
  "http",
  "multi-proto",

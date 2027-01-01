@@ -68,7 +68,7 @@ pub(crate) fn plan(config: &WebSocketConfig, procedure: &str, request: &Request<
         error,
     };
     let requested = procedure_of(request.path);
-    if requested != Some(procedure.trim_start_matches('/')) {
+    if requested != Some(procedure) {
         return refuse(ConnectError::unimplemented(format!(
             "this endpoint does not serve {}",
             requested.unwrap_or(request.path)
